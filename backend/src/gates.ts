@@ -64,3 +64,29 @@ function denied(cfg: Cfg, override: boolean, defaults = DEFAULT_GATES): string[]
 export function claudeDisallowed(cfg: Cfg, override = false): string[] {
   return denied(cfg, override);
 }
+
+const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Translate one Claude Code `Bash(...)` rule into an Antigravity permission rule.
+ *  `Bash(cmd:*)` (a legacy prefix rule) becomes `command(cmd)`; a rule with `*` wildcards becomes a strict
+ *  full-command regex (`command(regex:^...$)`) where `*` is `.*` and regex metacharacters stay literal. */
+export function agyRule(rule: string): string | null {
+  const bash = rule.match(/^Bash\(([\s\S]*)\)$/);
+  if (!bash) return rule;
+  const body = bash[1]!;
+  if (body.endsWith(":*") && !body.slice(0, -2).includes("*")) return `command(${body.slice(0, -2)})`;
+  if (!body.includes("*")) return `command(${body})`;
+  const regex = body.split("*").map(escapeRegex).join(".*");
+  return `command(regex:^${regex}$)`;
+}
+
+/** Noop's hard gates as `agy` `permissions.deny` rules. Rules in `[gates].extra` already using agy syntax
+ *  (`command(...)`, `write_file(...)`, `read_file(...)`, `read_url(...)`, `execute_url(...)`, `mcp(...)`) are kept as is. */
+export function agyDenied(cfg: Cfg, override = false): string[] {
+  const out: string[] = [];
+  for (const rule of denied(cfg, override)) {
+    const converted = agyRule(String(rule));
+    if (converted && !out.includes(converted)) out.push(converted);
+  }
+  return out;
+}

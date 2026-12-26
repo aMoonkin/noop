@@ -192,16 +192,38 @@ export function codexGatewayAuth(dir: string): string | null {
   return base && !/^https?:\/\/api\.openai\.com(\/|$)/.test(base) ? "base-url" : null;
 }
 
+/** CLI failover order: the owner's `[clis].preference` first when set, then the remaining agent CLIs. */
+export function orderedClis(cfg: Cfg): string[] {
+  const pref = Array.isArray(cfg.clis?.preference) ? cfg.clis.preference.map((c: unknown) => String(c)).filter((c: string) => AGENT_CLIS.includes(c)) : [];
+  return [...new Set([...pref, ...AGENT_CLIS])];
+}
+
+/** The Antigravity CLI config/credential folder for an account. */
+function agyHome(a: Account): string {
+  return a.default ? join(homedir(), ".gemini", "antigravity-cli") : a.dir;
+}
+
+/** Antigravity CLI signing in with a Gemini API key (`modelProvider: "gemini"`) rather than the OAuth subscription. */
+export function agyGatewayAuth(dir: string): string | null {
+  try {
+    const settings = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
+    return String(settings?.modelProvider ?? "").toLowerCase() === "gemini" ? "gemini-api-key" : null;
+  } catch { return null; }
+}
+
 function usesGateway(a: Account): boolean {
   if (a.auth) return a.auth === "api";
-  const dir = a.default ? join(homedir(), a.cli === "claude" ? ".claude" : ".codex") : a.dir;
-  if (a.cli === "claude") return !!gatewayAuth(dir);
-  if (a.cli === "codex") return !!codexGatewayAuth(dir);
+  if (a.cli === "claude") return !!gatewayAuth(a.default ? join(homedir(), ".claude") : a.dir);
+  if (a.cli === "codex") return !!codexGatewayAuth(a.default ? join(homedir(), ".codex") : a.dir);
+  if (a.cli === "agy") return !!agyGatewayAuth(agyHome(a));
   return false;
 }
 
 /** When the CLI's login was last written: a new login (another account) changes it. */
 function credStamp(a: Account): number {
+  if (a.cli === "agy") {
+    try { return statSync(join(agyHome(a), "antigravity-oauth-token-unified")).mtimeMs; } catch { return 0; }
+  }
   const dir = a.default ? join(homedir(), a.cli === "claude" ? ".claude" : ".codex") : a.dir;
   const f = join(dir, a.cli === "claude" ? ".credentials.json" : "auth.json");
   try { return statSync(f).mtimeMs; } catch {}
@@ -261,7 +283,7 @@ export function usable(a: Account): boolean {
 }
 
 /** The command that signs a CLI in on a machine, for notices. */
-export const loginHint = (cli: string) => (cli === "claude" ? "claude /login" : cli === "codex" ? "codex login" : `${cli} login`);
+export const loginHint = (cli: string) => (cli === "claude" ? "claude /login" : cli === "codex" ? "codex login" : cli === "agy" ? "agy login --no-browser" : `${cli} login`);
 
 /** Pick an available (cli, account) honoring preference order. */
 export function pickAccount(cfg: Cfg, clis: string[]): Account | null {
@@ -269,15 +291,13 @@ export function pickAccount(cfg: Cfg, clis: string[]): Account | null {
   return null;
 }
 
-const OTHER_CLI: Record<string, string> = { claude: "codex", codex: "claude" };
-
 /** After `failed` hit a quota/login wall (or nothing in `wanted` is usable when failed is null):
- *  another usable account of the same CLI first, else the other CLI (codex <-> claude) when `crossOk` allows it. */
+ *  another usable account of the same CLI first, else another agent CLI in `[clis].preference` order when `crossOk` allows it. */
 export function failoverAccount(cfg: Cfg, failed: Account | null, wanted: string[], installed: (cli: string) => boolean = (c) => !!Bun.which(c), crossOk: (cli: string) => boolean = () => true): Account | null {
   const same = failed ? [failed.cli] : wanted;
   const first = same.filter(installed);
   for (const cli of first) for (const a of accounts(cfg, cli)) if (usable(a) && !(failed && key(a) === key(failed))) return a;
-  const others = [...new Set(same.map((c) => OTHER_CLI[c]).filter((c) => c && !first.includes(c) && installed(c) && crossOk(c)))];
+  const others = orderedClis(cfg).filter((c) => !first.includes(c) && installed(c) && crossOk(c));
   return pickAccount(cfg, others);
 }
 
@@ -311,12 +331,14 @@ export async function onAccounts<T>(cfg: Cfg, cli: string, attempt: (a: Account)
 export function accountEnv(a: Account): Record<string, string> {
   if (a.shared) return namedEnv(a);
   const env: Record<string, string> = {};
-  if (a.auth === "oauth") Object.assign(env, { NOOP_CLAUDE_AUTH: "oauth", ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_BASE_URL: "" });
-  if (a.auth === "api") Object.assign(env, claudeApiEnv(a.default ? undefined : a.dir), { NOOP_CLAUDE_AUTH: "api", CLAUDE_CODE_OAUTH_TOKEN: "" });
-  // setup-token is saved in Noop's account state, including the default account.
-  if (a.cli === "claude" && a.auth !== "api") {
-    const tok = claudeOAuthToken(a);
-    if (tok) env.CLAUDE_CODE_OAUTH_TOKEN = tok;
+  if (a.cli === "claude") {
+    if (a.auth === "oauth") Object.assign(env, { NOOP_CLAUDE_AUTH: "oauth", ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_BASE_URL: "" });
+    if (a.auth === "api") Object.assign(env, claudeApiEnv(a.default ? undefined : a.dir), { NOOP_CLAUDE_AUTH: "api", CLAUDE_CODE_OAUTH_TOKEN: "" });
+    // setup-token is saved in Noop's account state, including the default account.
+    if (a.auth !== "api") {
+      const tok = claudeOAuthToken(a);
+      if (tok) env.CLAUDE_CODE_OAUTH_TOKEN = tok;
+    }
   }
   if (a.default) return env;
   mkdirSync(a.dir, { recursive: true });
@@ -331,10 +353,10 @@ export function accountEnv(a: Account): Record<string, string> {
 // "try again at/in <time>" is a quota reset hint. A vague "try again in a moment" is what a gateway 5xx says
 // ("a server-side issue, usually temporary"): counting it as quota put the account on a one-hour cooldown
 // and moved all its work to the other CLI over a blip.
-const QUOTA = /usage limit|rate[ -]?limit|limit reached|quota|credit balance is too low|no credits remaining|insufficient credits|purchase more credits|out of credits|\b402\b|add credits to continue|payment is past due|too many requests|\b429\b|overloaded|hit your .*limit|try again (at|in)(?! (?:a|a few|some) (?:moments?|bit|while|seconds?|minutes?)\b)/i;
+const QUOTA = /usage limit|rate[ -]?limit|limit reached|quota|quota exceeded|resource_exhausted|credit balance is too low|no credits remaining|insufficient credits|purchase more credits|out of credits|\b402\b|add credits to continue|payment is past due|too many requests|\b429\b|overloaded|hit your .*limit|five hour limit|weekly limit|try again (at|in)(?! (?:a|a few|some) (?:moments?|bit|while|seconds?|minutes?)\b)/i;
 // "login reached its time limit" is Claude Code's wording for a subscription login that expired and cannot be renewed.
 // Unrecognised, it is not an auth failure: the account is never parked and chat never fails over to the next account.
-const AUTH = /not logged in|please run \/login|invalid api key|authentication[_ ]error|\b401\b|oauth (token|session) (has )?expired|login reached its time limit|login required|unauthorized|codex login|no valid authentication found|please sign in|matches no signed-in account/i;
+const AUTH = /not logged in|please run \/login|invalid api key|authentication[_ ]error|authentication required|\b401\b|oauth (token|session) (has )?expired|login reached its time limit|login required|unauthenticated|unauthorized|codex login|agy login|no valid authentication found|please sign in|matches no signed-in account/i;
 
 export type Failure = "quota" | "auth" | null;
 
@@ -435,7 +457,7 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
     if (st.told !== st.cooldown_until) {
       st.told = st.cooldown_until;
       const same = accounts(cfg, a.cli).filter((other) => key(other) !== key(a) && usable(other)).map((other) => `${other.cli}/${other.name}`);
-      const others = [...same, ...(cfg.clis?.preference ?? ["claude", "codex"]).filter((c: string) => c !== a.cli && Bun.which(c) && accounts(cfg, c).some(usable))];
+      const others = [...same, ...orderedClis(cfg).filter((c: string) => c !== a.cli && Bun.which(c) && accounts(cfg, c).some(usable))];
       const until = new Date(st.cooldown_until), loc = L("en-US", "zh-CN");
       // Include the date when the cooldown ends on a different day.
       const day = until.toDateString() === new Date().toDateString() ? "" : `${until.toLocaleDateString(loc, { month: "short", day: "numeric" })} `;
@@ -457,8 +479,10 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
     if (st.told !== `gateway:${day}`) {
       st.told = `gateway:${day}`;
       journal(host, `${key(a)} gateway auth failed → cooldown 1h (no OAuth login for gateway accounts)`);
-      const other = cliName(OTHER_CLI[a.cli] ?? "claude");
-      const where = a.cli === "claude" ? "~/.claude/settings.json (ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN)" : "~/.codex/config.toml ([model_providers.*]: experimental_bearer_token / env_key / base_url)";
+      const other = cliName(orderedClis(cfg).find((c) => c !== a.cli) ?? AGENT_CLIS[0]);
+      const where = a.cli === "claude" ? "~/.claude/settings.json (ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN)"
+        : a.cli === "codex" ? "~/.codex/config.toml ([model_providers.*]: experimental_bearer_token / env_key / base_url)"
+        : "~/.gemini/antigravity-cli/settings.json (modelProvider)";
       void notify([L(`${cliName(a.cli)} (${host}) authenticates through an API gateway and the gateway rejected the token. Tasks go to ${other} for now. No login link will be sent: replace the token in ${where}.`,
         `${cliName(a.cli)}（${host}）使用 API 网关鉴权，网关拒绝了令牌，任务暂时交给 ${other}。这里不适用 OAuth 登录，不会再发登录链接；请更换 ${where} 里的令牌。`)].join("\n"), cfg, { kind: "notice" });
     }
@@ -502,7 +526,7 @@ export async function reportNetworkBlock(cfg: Cfg, host: string) {
 }
 
 async function alertIfAllExhausted(cfg: Cfg) {
-  const clis: string[] = cfg.clis?.preference ?? ["claude", "codex"];
+  const clis = orderedClis(cfg);
   const installed = clis.filter((c) => Bun.which(c));
   if (pickAccount(cfg, installed)) return;
   // every account switched off is the owner's own pause, not an outage to report
@@ -522,31 +546,34 @@ async function alertIfAllExhausted(cfg: Cfg) {
 }
 
 // ------------------------------------------------------------------ remote-assisted login
-type Pending = { id: string; account: string; proc: ReturnType<typeof Bun.spawn>; started: number };
+type Pending = { id: string; account: string; cli: string; proc: ReturnType<typeof Bun.spawn>; started: number };
 const pending = new Map<string, Pending>();
 
 function loginCommand(a: Account): { cmd: string[]; needsCode: boolean } {
   if (a.cli === "codex") return { cmd: ["codex", "login", "--device-auth"], needsCode: false };
+  if (a.cli === "agy") return { cmd: ["agy", "login", "--no-browser"], needsCode: true };
   // claude setup-token prints an OAuth URL, waits for the pasted code, then prints a long-lived token
   return { cmd: ["claude", "setup-token"], needsCode: true };
 }
 
 /** How to run a login command so it can print its link without a monitor.
- * - codex `login --device-auth` prints plain text: run it as is. Wrapping it in BSD `script` on macOS broke it,
- *   because Bun's stdin pipe is a socket and `script` exits 1 with "tcgetattr/ioctl: Operation not supported on socket".
+ * - codex `login --device-auth` and agy `login --no-browser` print plain text: run them as is. Wrapping them in
+ *   BSD `script` on macOS broke it, because Bun's stdin pipe is a socket and `script` exits 1 with
+ *   "tcgetattr/ioctl: Operation not supported on socket".
  * - claude `setup-token` is a TUI that prints nothing without a terminal: give it a real pseudo-terminal
  *   (Bun's `terminal` spawn option) on macOS, `script` on Linux, the bare command elsewhere. */
 export function loginSpawn(cli: string, cmd: string[], platform: string = process.platform, hasScript = !!Bun.which("script")): { argv: string[]; pty: boolean } {
-  if (cli === "codex") return { argv: cmd, pty: false };
+  if (cli === "codex" || cli === "agy") return { argv: cmd, pty: false };
   if (platform === "linux" && hasScript) return { argv: ["script", "-qfec", cmd.map((c) => `'${c}'`).join(" "), "/dev/null"], pty: false };
   if (platform === "darwin") return { argv: cmd, pty: true };
   return { argv: cmd, pty: false };
 }
 
-// claudeAuthArgs only fits `claude -p`: `claude setup-token` rejects --settings and exits 1 before printing a link.
+// claudeAuthArgs only fits `claude -p`: `claude setup-token` rejects --settings and exits 1 before printing a link,
+// and agy/codex have no Claude auth environment.
 export function loginArgv(a: Account): string[] {
   const { cmd } = loginCommand(a);
-  return a.cli === "claude" ? cmd : [...cmd, ...claudeAuthArgs(accountEnv(a))];
+  return a.cli === "claude" || a.cli === "agy" ? cmd : [...cmd, ...claudeAuthArgs(accountEnv(a))];
 }
 
 export async function startLogin(a: Account, cfg: Cfg) {
@@ -563,7 +590,7 @@ export async function startLogin(a: Account, cfg: Cfg) {
   const proc = pty
     ? Bun.spawn(argv, { env, terminal: { cols: 500, rows: 50, data: (_t, d) => void onData(dec.decode(d, { stream: true })) } })
     : Bun.spawn(argv, { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
-  pending.set(id, { id, account: k, proc, started: Date.now() });
+  pending.set(id, { id, account: k, cli: a.cli, proc, started: Date.now() });
   let buf = "";
   let sent = false;
   const host = hostName(cfg);
@@ -615,9 +642,9 @@ export const pendingLoginIds = () => new Set(pending.keys());
 /** Type a pasted login code, then press Enter in a separate write. `claude setup-token` (an Ink TUI) reads one
  *  multi-character chunk as a paste and drops the "\r" inside it: the code sat in the field unsubmitted until the
  *  30-minute kill (exit 143), so every code the owner replied with was lost. */
-export function typeLoginCode(write: (s: string) => void, code: string, enterDelayMs = 500): void {
+export function typeLoginCode(write: (s: string) => void, code: string, enterDelayMs = 500, enter = "\r"): void {
   write(code.trim());
-  setTimeout(() => write("\r"), enterDelayMs);
+  setTimeout(() => write(enter), enterDelayMs);
 }
 
 export function submitLoginCode(id: string, code: string): boolean {
@@ -625,7 +652,8 @@ export function submitLoginCode(id: string, code: string): boolean {
   if (!p) return false;
   if (p.proc.terminal) { const t = p.proc.terminal; typeLoginCode((s) => t.write(s), code); return true; }
   const stdin = p.proc.stdin as import("bun").FileSink;
-  typeLoginCode((s) => { stdin.write(s); stdin.flush(); }, code);
+  // Plain-text logins (agy `login --no-browser`) read a line from a pipe ("\n"); `script`-wrapped claude needs "\r".
+  typeLoginCode((s) => { stdin.write(s); stdin.flush(); }, code, 500, p.cli === "agy" ? "\n" : "\r");
   return true;
 }
 
@@ -649,7 +677,7 @@ function loginRetryDue(st: AState): boolean {
 /** Periodically retry logins for accounts still flagged (e.g. after an expired link). */
 export async function retryLogins(cfg: Cfg) {
   const s = load();
-  for (const cli of ["claude", "codex"]) for (const a of accounts(cfg, cli)) {
+  for (const cli of orderedClis(cfg)) for (const a of accounts(cfg, cli)) {
     const st = s.accounts[key(a)];
     if (!st?.needs_login || pending.size || !Bun.which(cli)) continue;
     if (sharedKeyId(a)) continue; // a shared token is replaced in Settings → Keys, a login here cannot

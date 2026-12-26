@@ -9,6 +9,7 @@
 // reply goes back as a normal feed event.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { type Account, accountEnv, accounts, claudeAuthArgs, classify, reportFailure, sharedKeyId, usable } from "./accounts";
+import { AGY_DENY_ALL_TOOLS, agyInputMessage, agyResult, agyStepUpdate } from "./agy-output";
 import { sharedSecrets } from "./secrets";
 import { channelPrompt } from "./channels";
 import { homedir } from "node:os";
@@ -264,6 +265,128 @@ export class ClaudeModel implements Model {
       };
     } }));
     if (!models.length) throw new Error("No Claude account available");
+    return new FallbackModel(models, undefined, (err) => classify(String(err)) !== null).open(system);
+  }
+}
+
+/** `agy --input-format stream-json` in stream-json mode, spawned ahead of time like ClaudeProcessModel. One long-lived
+ *  process per conversation: each send writes one user message and reads stdout until the turn's `result` event.
+ *  agy has no `--system-prompt` flag, so the system prompt is prepended to the first turn only. */
+export class AgyProcessModel implements Model {
+  private next: { proc: ReturnType<typeof Bun.spawn>; stderr: Promise<string>; tail: () => string } | null = null;
+  constructor(private model = "gemini-helium-low", private cli = "agy", private timeoutMs = 45_000, private account?: Account) {}
+  private spawn() {
+    mkdirSync(BRAIN_DIR, { recursive: true });
+    const authEnv = this.account ? accountEnv(this.account) : {};
+    const cmd = [this.cli, "--input-format", "stream-json", "--output-format", "stream-json",
+      "--mode", "plan", "--disable-slash-commands",
+      "--settings", JSON.stringify({ permissions: { deny: AGY_DENY_ALL_TOOLS } }),
+      ...(this.model ? ["--model", this.model] : [])];
+    const proc = Bun.spawn(cmd, { cwd: BRAIN_DIR, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...process.env, ...authEnv } });
+    let errTail = "";
+    const stderr = (async () => {
+      const dec = new TextDecoder();
+      try {
+        for await (const chunk of proc.stderr as ReadableStream<Uint8Array>) {
+          errTail = (errTail + dec.decode(chunk, { stream: true })).slice(-4096);
+        }
+      } catch {}
+      return errTail;
+    })();
+    return { proc, stderr, tail: () => errTail };
+  }
+  /** Spawn the next process now, so the first message is fast too. */
+  warm(_system = "") { if (!this.next || this.next.proc.exitCode !== null) { this.next?.proc.kill(); this.next = this.spawn(); } }
+  async open(system: string) {
+    this.warm(system);
+    const { proc, stderr, tail } = this.next!;
+    this.next = null;
+    setTimeout(() => this.warm(system), 0); // the one after
+    const stdin = proc.stdin as import("bun").FileSink;
+    const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    let first = true;
+    const nextResult = async (): Promise<string> => {
+      let text = "";
+      for (;;) {
+        const nl = buf.indexOf("\n");
+        if (nl >= 0) {
+          const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+          let event: any; try { event = JSON.parse(line); } catch { continue; }
+          const step = agyStepUpdate(event);
+          if (step) {
+            if (step.step_type === "agent_response" && typeof step.text_delta === "string") text += step.text_delta;
+            continue;
+          }
+          const result = agyResult(event);
+          if (result) {
+            if (!result.ok) throw new Error(result.error ?? `agy result status ${String(event.result?.status ?? "unknown")}`);
+            return result.response || text;
+          }
+          continue;
+        }
+        const { value, done } = await reader.read();
+        if (done) {
+          const err = (await Promise.race([stderr, Bun.sleep(200).then(tail)])).trim();
+          throw new Error(err || "model process ended");
+        }
+        buf += dec.decode(value, { stream: true });
+      }
+    };
+    return {
+      send: async (message: string) => {
+        const content = first ? `${system}\n\n${message}` : message;
+        first = false;
+        stdin.write(agyInputMessage(content));
+        stdin.flush();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          return await Promise.race([nextResult(), new Promise<string>((_, rej) => { timer = setTimeout(() => rej(new Error("model timeout")), this.timeoutMs); })]);
+        } finally { clearTimeout(timer); }
+      },
+      close: () => { try { stdin.end(); } catch {} proc.kill(); },
+    };
+  }
+}
+
+/** Chat shares the task runner's account priority, cooldowns, and assisted login. */
+export class AgyModel implements Model {
+  private processes = new Map<string, AgyProcessModel>();
+  constructor(private model = "gemini-helium-low", private cli = "agy", private timeoutMs = 45_000) {}
+  private candidates() {
+    return accounts(loadConfig(), "agy").filter(usable);
+  }
+  private process(a: Account) {
+    const key = `${a.name}:${a.auth ?? "default"}:${sharedKeyId(a)}`;
+    let model = this.processes.get(key);
+    if (!model) {
+      model = new AgyProcessModel(this.model, this.cli, this.timeoutMs, a);
+      this.processes.set(key, model);
+    }
+    return model;
+  }
+  warm(system: string) {
+    const a = this.candidates()[0];
+    if (a) this.process(a).warm(system);
+  }
+  async open(system: string) {
+    const cfg = loadConfig();
+    const models: Model[] = this.candidates().map((a) => ({ open: async (prompt: string) => {
+      const session = await this.process(a).open(prompt);
+      return {
+        close: () => session.close(),
+        send: async (text: string) => {
+          try { return await session.send(text); }
+          catch (error) {
+            const kind = classify(String(error));
+            if (kind) await reportFailure(a, kind, String(error), cfg);
+            throw error;
+          }
+        },
+      };
+    } }));
+    if (!models.length) throw new Error("No Antigravity account available");
     return new FallbackModel(models, undefined, (err) => classify(String(err)) !== null).open(system);
   }
 }

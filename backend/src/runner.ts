@@ -6,13 +6,14 @@ import { stallCheck } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { codexMessage, codexTurnError } from "./codex-output";
+import { AGY_DENY_ALL_TOOLS, AGY_SLOW_TOOL, agyInitModel, agyInputMessage, agyMessages, agyResult, agyStepUpdate } from "./agy-output";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
-  type Cfg, type PlanItem, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, precedents, readPolicies, readMemory, readIf, unshim, readTail, recentJournal, signature,
+  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, precedents, readPolicies, readMemory, readIf, unshim, readTail, recentJournal, signature,
   promptStdin,
 } from "./core";
-import { claudeDisallowed } from "./gates";
+import { agyDenied, claudeDisallowed } from "./gates";
 import { mergePrompt } from "./merge";
 import { channelPrompt } from "./channels";
 import { claudeMcpConfig, codexMcpLaunch, mcpServers, usableMcp, withOAuth } from "../../src/state/mcp-servers";
@@ -212,6 +213,19 @@ export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs:
     cmd.push(...mcpArgs);
     return [...cmd, "-"];
   }
+  if (cli === "agy") {
+    const cmd = ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands"];
+    if (c.permission_mode === "auto" || c.permission_mode === "accept-edits" || c.permission_mode === "plan") cmd.push("--mode", c.permission_mode);
+    else cmd.push("--dangerously-skip-permissions");
+    if (c.sandbox) cmd.push("--sandbox");
+    if (c.model) cmd.push("--model", String(c.model));
+    if (c.effort) cmd.push("--effort", String(c.effort));
+    if (c.agent) cmd.push("--agent", String(c.agent));
+    const deny = agyDenied(cfg, gateOverride);
+    if (deny.length) cmd.push("--settings", JSON.stringify({ permissions: { deny } }));
+    cmd.push(...mcpArgs);
+    return cmd;
+  }
   throw new Error(`unknown cli ${cli}`);
 }
 
@@ -252,12 +266,19 @@ export function codexSkillNames(cwd: string, codexHome = process.env.CODEX_HOME 
   return names;
 }
 
-/** The model a CLI is started with: an explicit `--model`/`-m`, else Codex's own config default. */
-export function startModel(cli: string, cmd: string[], codexHome?: string): string | undefined {
+/** The model a CLI is started with: an explicit `--model`/`-m`, else Codex's own config default,
+ *  or `agy`'s default model from its settings.json. */
+export function startModel(cli: string, cmd: string[], codexHome?: string, agyHome?: string): string | undefined {
   codexHome ??= process.env.CODEX_HOME ?? join(homedir(), ".codex");
   const i = cmd.findIndex((c) => c === "--model" || c === "-m");
   if (i >= 0 && cmd[i + 1]) return cmd[i + 1];
   if (cli === "codex") return readIf(join(codexHome, "config.toml"), 100000).match(/^\s*model\s*=\s*"([^"]+)"/m)?.[1];
+  if (cli === "agy") {
+    try {
+      const settings = JSON.parse(readFileSync(join(agyHome ?? join(homedir(), ".gemini", "antigravity-cli"), "settings.json"), "utf8"));
+      return typeof settings?.model === "string" && settings.model ? settings.model : undefined;
+    } catch { return undefined; }
+  }
   return undefined;
 }
 
@@ -330,6 +351,7 @@ export const KILLED = "\n[killed]";
  *  environment through its env indirections. */
 export async function mcpLaunch(cli: string, cfg: Cfg, secrets?: Record<string, string>): Promise<{ args: string[]; env: Record<string, string>; file?: string }> {
   if (Array.isArray(cfg.clis?.[cli]?.command)) return { args: [], env: {} };
+  if (cli === "agy") return { args: [], env: {} }; // agy has no MCP config flag
   const env = { ...process.env, ...(secrets ?? await sharedSecrets(cfg)) };
   const list = sharedMcp(cfg, env);
   if (!list.length) return { args: [], env: {} };
@@ -348,6 +370,13 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   extraEnv: Record<string, string> = {}, retryEmpty = true): Promise<string> {
   const mcp = await mcpLaunch(cli, cfg).catch(() => ({ args: [] as string[], env: {} as Record<string, string>, file: undefined }));
   const cmd = cliCommand(cli, cfg, gateOverride, [...mcp.args, ...(cli === "claude" ? claudeAuthArgs(extraEnv) : [])]);
+  const flagValue = (name: string, argv: string[]) => {
+    const i = argv.indexOf(name);
+    if (i >= 0) return argv[i + 1];
+    return argv.find((a) => a.startsWith(`${name}=`))?.slice(name.length + 1);
+  };
+  const agyStreamIn = cli === "agy" && flagValue("--input-format", cmd) === "stream-json";
+  const agyJson = cli === "agy" && flagValue("--output-format", cmd) === "stream-json";
   const timeoutMs = (cfg.clis?.timeout_minutes ?? 60) * 60_000;
   const stallMs = (cfg.clis?.stall_minutes ?? 20) * 60_000;
   const dir = cwd.replace(/^~/, homedir());
@@ -355,7 +384,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   mkdirSync(P("logs", "runs"), { recursive: true });
   // a measurement holds this host (backend/src/bench.ts): a new agent would run unpaused through it, so start after it
   while (leaseHeld()) await Bun.sleep(2000);
-  const input = promptStdin(prompt);
+  const input = promptStdin(agyStreamIn ? agyInputMessage(prompt) : prompt);
   const proc = Bun.spawn(scoped(unshim(cmd), `${logFile.split("/").pop()!.replace(/\.log$/, "")}-${Date.now()}`), {
     cwd: existsSync(dir) ? dir : ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe",
     // Claude -p stops background subagents 10 min after the last turn; our own run limit bounds the run instead
@@ -373,9 +402,10 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
 
   // what the agent is doing: every chunk of output is a sign of life; Claude streams also name each step
   const codexJson = cli === "codex" && cmd.includes("--json");
-  const json = cmd.includes("stream-json") || codexJson;
+  const json = cmd.includes("stream-json") || codexJson || agyJson;
   const act = { at: Date.now(), step: undefined as string | undefined, steps: 0, model: startModel(cli, cmd, extraEnv.CODEX_HOME), plan: undefined as PlanItem[] | undefined };
   const inFlight = new Map<string, string>(); // tool_use id → tool name, until its result comes back
+  const agySteps = new Set<string>(); // agy step_index values already counted, so repeated ACTIVE updates count once
   let resultText: string | undefined, assistantText = "", turnErrors = "", seenTurnError = "";
   let promptBlocked = false;
   const touch = () => {
@@ -406,6 +436,37 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
       // empty run can still be retried, but put them in the text classify reads.
       const failure = codexTurnError(e);
       if (failure && failure !== seenTurnError) { seenTurnError = failure; turnErrors += `ERROR: ${failure}\n`; }
+      return line;
+    }
+    if (agyJson) {
+      const model = agyInitModel(e);
+      if (model) act.model = model;
+      const step = agyStepUpdate(e);
+      if (step) {
+        if (step.step_type === "tool") {
+          const stepKey = step.step_index !== undefined ? String(step.step_index)
+            : `${step.tool_name ?? step.tool_info?.name ?? "tool"}:${JSON.stringify(step.tool_info?.parameters ?? step.tool_info ?? {})}`;
+          const name = step.tool_name || step.tool_info?.name || "tool";
+          act.step = toolStep(name, step.tool_info?.parameters ?? step.tool_info ?? {});
+          if (!agySteps.has(stepKey)) { agySteps.add(stepKey); act.steps++; }
+          if (step.state === "DONE" || step.state === "ERROR") inFlight.delete(stepKey);
+          else inFlight.set(stepKey, name);
+        } else if (step.step_type === "agent_response" && typeof step.text_delta === "string") {
+          assistantText += step.text_delta;
+        }
+        return line;
+      }
+      const result = agyResult(e);
+      if (result) {
+        if (result.ok) {
+          const text = result.response ?? "";
+          if (text) resultText = resultText === undefined ? text : `${resultText}\n\n${text}`;
+        } else {
+          const failure = result.error ?? "unknown error";
+          if (failure !== seenTurnError) { seenTurnError = failure; turnErrors += `ERROR: ${failure}\n`; }
+        }
+        return line;
+      }
       return line;
     }
     if (e.type === "system" && e.subtype === "init" && e.model) act.model = String(e.model);
@@ -470,7 +531,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   // a run that has gone quiet: no output at all, and nothing slow in flight (a sub-agent may work quietly for long)
   const sleepState = { lastActivity: act.at, lastTick: Date.now() };
   const watch = setInterval(() => {
-    const slow = [...inFlight.values()].some((n) => /^(Task|Agent)$/.test(n));
+    const slow = [...inFlight.values()].some((n) => AGY_SLOW_TOOL.test(n));
     if (act.at > sleepState.lastActivity) sleepState.lastActivity = act.at;
     const lease = leaseHeld();
     if (lease) sleepState.lastActivity = Date.now(); // a measurement holds the host (backend/src/bench.ts): quiet is expected
@@ -587,23 +648,28 @@ function repairJson(json: string): string {
 
 /** The models that route each owner message, fastest first: a choice made within seconds, not a judgement.
  * `[router] cli/model` in config.toml puts one first; the others are fallbacks when its CLI is missing or fails. */
-const ROUTERS = [{ cli: "claude", model: "claude-haiku-5-5" }, { cli: "codex", model: "gpt-6-luna" }];
+const ROUTERS = [{ cli: "claude", model: "claude-haiku-5-5" }, { cli: "codex", model: "gpt-6-luna" }, { cli: "agy", model: "gemini-helium-low" }];
+const ROUTER_DEFAULT_MODEL: Record<string, string> = { claude: "claude-haiku-5-5", codex: "gpt-6-luna", agy: "gemini-helium-low" };
 
 /** One quick structured call for routing (the fastest model available); null when none answered.
  * Uses `onAccounts` so shared keys (Settings → Claude) and account failover apply here just as in chat and judge. */
 export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
-  const own = cfg.router?.cli === "claude" || cfg.router?.cli === "codex" ? [{ cli: String(cfg.router.cli), model: String(cfg.router.model ?? "") }] : [];
+  const own = typeof cfg.router?.cli === "string" && AGENT_CLIS.includes(cfg.router.cli)
+    ? [{ cli: cfg.router.cli, model: String(cfg.router.model ?? "") }] : [];
   let log = "";
   let result: any = null;
   for (const r of [...own, ...ROUTERS.filter((x) => x.cli !== own[0]?.cli)]) {
     if (!Bun.which(r.cli)) continue;
-    const model = r.model || (r.cli === "claude" ? "claude-haiku-5-5" : "gpt-6-luna");
+    const model = r.model || ROUTER_DEFAULT_MODEL[r.cli] || "";
     result = await onAccounts(cfg, r.cli, async (a) => {
       const env = accountEnv(a);
       const cmd = r.cli === "claude"
         ? ["claude", "-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", ...(model ? ["--model", model] : []), ...claudeAuthArgs(env)]
-        : ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(model ? ["-m", model] : []), "-c", 'model_reasoning_effort="low"', "-"];
-      const input = promptStdin(prompt);
+        : r.cli === "codex"
+        ? ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(model ? ["-m", model] : []), "-c", 'model_reasoning_effort="low"', "-"]
+        : ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--mode", "plan", "--disable-slash-commands",
+          "--settings", JSON.stringify({ permissions: { deny: AGY_DENY_ALL_TOOLS } }), ...(model ? ["--model", model] : [])];
+      const input = promptStdin(r.cli === "agy" ? agyInputMessage(prompt) : prompt);
       const proc = Bun.spawn(unshim(cmd), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
       input.done();
       const timer = setTimeout(() => proc.kill("SIGKILL"), (cfg.router?.timeout_seconds ?? 45) * 1000);
@@ -611,8 +677,9 @@ export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promi
       await proc.exited;
       clearTimeout(timer);
       log += `${r.cli}/${a.name} ${model}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;
-      const m = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? out.match(/(\{[\s\S]*\})/);
-      try { return { result: JSON.parse(m![1]), output: out }; } catch { return { result: null, output: `${out}\n${err}` }; }
+      const text = r.cli === "agy" ? agyMessages(out) : out;
+      const m = [...text.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? text.match(/(\{[\s\S]*\})/);
+      try { return { result: JSON.parse(m![1]), output: out }; } catch { return { result: null, output: r.cli === "agy" ? `${text}\n${out}\n${err}` : `${out}\n${err}` }; }
     });
     if (result) break;
   }
@@ -626,8 +693,8 @@ export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promi
  * returned nothing and each card reached the owner as a judge "error" (D-J0079 onward, 2026-11-27). When every account
  * of the configured CLI fails or hits quota, it falls back to another installed CLI rather than dropping the ruling. */
 export async function ask(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
-  const primary = cfg.judge?.cli === "codex" ? "codex" : "claude";
-  const fallbacks = ["claude", "codex"].filter((c) => c !== primary && Bun.which(c));
+  const primary = typeof cfg.judge?.cli === "string" && AGENT_CLIS.includes(cfg.judge.cli) ? cfg.judge.cli : "claude";
+  const fallbacks = AGENT_CLIS.filter((c) => c !== primary && Bun.which(c));
   const clis = Bun.which(primary) || !fallbacks.length ? [primary, ...fallbacks] : fallbacks;
   let log = "";
   let result: any = null;
@@ -635,10 +702,15 @@ export async function ask(prompt: string, cfg: Cfg, logFile: string): Promise<an
     result = await onAccounts(cfg, cli, async (a) => {
       const env = accountEnv(a);
       const model = cli === primary && cfg.judge?.model ? cfg.judge.model : "claude-opus-5-5";
+      const agyModel = (cli === primary && cfg.judge?.model) || cfg.clis?.agy?.model
+        ? String(cli === primary && cfg.judge?.model ? cfg.judge.model : cfg.clis.agy.model) : "";
       const cmd = cli === "claude"
         ? ["claude", "-p", "--output-format", "text", "--model", model, "--tools", "", ...claudeAuthArgs(env)]
-        : ["codex", "exec", "--skip-git-repo-check", "-"];
-      const input = promptStdin(prompt);
+        : cli === "codex"
+        ? ["codex", "exec", "--skip-git-repo-check", "-"]
+        : ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--mode", "plan", "--disable-slash-commands",
+          "--settings", JSON.stringify({ permissions: { deny: AGY_DENY_ALL_TOOLS } }), ...(agyModel ? ["--model", agyModel] : [])];
+      const input = promptStdin(cli === "agy" ? agyInputMessage(prompt) : prompt);
       const proc = Bun.spawn(unshim(cmd), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
       input.done();
       const timer = setTimeout(() => proc.kill("SIGKILL"), (cfg.judge?.timeout_minutes ?? 10) * 60_000); // runs inside locked()
@@ -646,8 +718,9 @@ export async function ask(prompt: string, cfg: Cfg, logFile: string): Promise<an
       await proc.exited;
       clearTimeout(timer);
       log += `${cli}/${a.name}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;
-      const m = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? out.match(/(\{[\s\S]*\})/);
-      try { return { result: JSON.parse(m![1]), output: out }; } catch { return { result: null, output: `${out}\n${err}` }; }
+      const text = cli === "agy" ? agyMessages(out) : out;
+      const m = [...text.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? text.match(/(\{[\s\S]*\})/);
+      try { return { result: JSON.parse(m![1]), output: out }; } catch { return { result: null, output: cli === "agy" ? `${text}\n${out}\n${err}` : `${out}\n${err}` }; }
     });
     if (result) break;
   }

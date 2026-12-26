@@ -18,7 +18,7 @@ import { basename, dirname, join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { type AccountInfo, type AuthMode, AUTH_FILE, accountsInfo, validMode } from "./accounts";
 import { cliCommand, startModel } from "./runner";
-import { type Cfg, DATA, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, hostName, hostPriority, ownerTags, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc, UPDATE_REQUEST, watchClis } from "./core";
+import { type Cfg, DATA, JOURNAL_DAY, L, P, AGENT_CLIS, _commitPush, _pull, hm, isEnglish, allowedClis, hostName, hostPriority, ownerTags, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc, UPDATE_REQUEST, watchClis } from "./core";
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "../cloud/src/uploads";
 import { timingSafeEqual } from "node:crypto";
 import { readable, validPath } from "../cloud/src/files";
@@ -353,7 +353,10 @@ export function settingsView() {
       hosts: knownHosts().map((host) => ({ host, priority: hostPriority(cfg, host), primary: host === primaryHost(cfg), tags: ownerTags(cfg, host), caps: beatCaps(host) })),
       tag_glossary: TAG_GLOSSARY,
     },
-    options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"]], autonomy: ["onboarding", "assisted", "autonomous"] },
+    options: { clis: [
+      ["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"],
+      ["agy"], ["agy", "claude"], ["claude", "agy"], ["agy", "codex"], ["codex", "agy"],
+    ], autonomy: ["onboarding", "assisted", "autonomous"] },
   };
 }
 
@@ -444,7 +447,7 @@ export async function updateFleet(): Promise<string> {
  *  reads before picking an account, so the switch reaches it with its next pull. */
 export async function setHostAuth(host: unknown, cli: unknown, mode: unknown): Promise<string> {
   if (typeof host !== "string" || !/^[\w.-]{1,64}$/.test(host)) return "host required";
-  if (cli !== "claude" && cli !== "codex") return "cli must be claude or codex";
+  if (typeof cli !== "string" || !AGENT_CLIS.includes(cli)) return `cli must be one of ${AGENT_CLIS.join(", ")}`;
   if (!validMode(mode)) return "mode must be auto, oauth, api or an account name";
   await locked(async () => {
     await _pull().catch(() => {});

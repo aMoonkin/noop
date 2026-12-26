@@ -4,10 +4,11 @@
 // "something's wrong → ask AI to fix it" integration.
 import { $ } from "bun";
 import { codexMessages } from "./codex-output";
+import { agyInputMessage, agyMessages } from "./agy-output";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { arch, homedir, platform, release } from "node:os";
 import { join } from "node:path";
-import { type Cfg, CODE, L, DATA, hostName, HOME_DIR, promptStdin, unshim } from "./core";
+import { type Cfg, AGENT_CLIS, CODE, L, DATA, hostName, HOME_DIR, promptStdin, unshim } from "./core";
 import { shellBash } from "./shell";
 
 const STATE = join(HOME_DIR, "medic.json");
@@ -27,7 +28,7 @@ async function context(): Promise<string> {
     `OS: ${platform()} ${release()} ${arch()} · host ${hostName({})}`,
     `framework: ${CODE} @ ${await sh(`git -C '${CODE}' log -1 --oneline 2>&1`)} · status:\n${await sh(`git -C '${CODE}' status --short 2>&1 | head -20`)}`,
     `data: ${DATA} · sync ${await (await import("./sync")).syncStatus().catch((e) => String(e))}`,
-    `tools: ${await sh("for b in bun git gh claude codex; do printf '%s=%s ' $b \"$(command -v $b || echo missing)\"; done")}`,
+    `tools: ${await sh("for b in bun git gh claude codex agy; do printf '%s=%s ' $b \"$(command -v $b || echo missing)\"; done")}`,
     `bun ${await sh("bun --version 2>&1")} · gh auth: ${await sh("gh auth status 2>&1 | head -4")}`,
     `service log tail:\n${svc}`,
   ].join("\n");
@@ -52,6 +53,14 @@ ${ctx}
 
 End with one \`\`\`json block: {"fixed": true|false, "summary": "...", "owner_action": "command or empty", "pr": "url or empty"}`;
 
+/** The argv for a medic run on `cli`. */
+export function medicCommand(cli: string): string[] {
+  if (cli === "claude") return ["claude", "-p", "--output-format", "text", "--permission-mode", "bypassPermissions", "--disallowedTools", "Bash(git push --force:*)", "Bash(git push -f:*)", "Bash(rm -rf /:*)", "Bash(rm -rf ~:*)"];
+  if (cli === "codex") return ["codex", "exec", "--json", "--skip-git-repo-check", "--approve-for-me", "-c", "sandbox_workspace_write.network_access=true", "-"];
+  return ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--dangerously-skip-permissions", "--disable-slash-commands",
+    "--settings", JSON.stringify({ permissions: { deny: ["command(git push --force)", "command(git push -f)", "command(rm -rf /)", "command(rm -rf ~)"] } })];
+}
+
 /** Run the medic. `auto` = triggered by a failure (rate-limited to once per hour per problem kind). */
 export async function medic(problem: string, cfg: Cfg, opts: { auto?: boolean; kind?: string } = {}) {
   if (process.env.HUB_NO_MEDIC || cfg.medic?.enabled === false) return null;
@@ -62,19 +71,17 @@ export async function medic(problem: string, cfg: Cfg, opts: { auto?: boolean; k
   mkdirSync(LOGDIR, { recursive: true });
   writeFileSync(STATE, JSON.stringify(state));
 
-  const cli = ["claude", "codex"].find((c) => Bun.which(c));
-  if (!cli) { console.error("medic: neither claude nor codex is installed"); return null; }
+  const cli = AGENT_CLIS.find((c) => Bun.which(c));
+  if (!cli) { console.error(`medic: none of ${AGENT_CLIS.join(", ")} is installed`); return null; }
   const prompt = PROMPT(problem, await context(), cfg.medic?.push !== false);
-  const cmd = cli === "claude"
-    ? ["claude", "-p", "--output-format", "text", "--permission-mode", "bypassPermissions", "--disallowedTools", "Bash(git push --force:*)", "Bash(git push -f:*)", "Bash(rm -rf /:*)", "Bash(rm -rf ~:*)"]
-    : ["codex", "exec", "--json", "--skip-git-repo-check", "--approve-for-me", "-c", "sandbox_workspace_write.network_access=true", "-"];
+  const cmd = medicCommand(cli);
   console.error(`🩺 medic (${cli}) is looking at: ${problem.split("\n")[0].slice(0, 120)}`);
-  const input = promptStdin(prompt);
+  const input = promptStdin(cli === "agy" ? agyInputMessage(prompt) : prompt);
   const p = Bun.spawn(unshim(cmd), { cwd: CODE, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, HUB_NO_MEDIC: "1" } });
   input.done();
   const timer = setTimeout(() => p.kill(), (cfg.medic?.timeout_minutes ?? 30) * 60_000);
   const [raw, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
-  const out = cli === "codex" ? codexMessages(raw) : raw;
+  const out = cli === "codex" ? codexMessages(raw) : cli === "agy" ? agyMessages(raw) : raw;
   await p.exited; clearTimeout(timer);
   const log = join(LOGDIR, `${new Date().toISOString().replace(/[:.]/g, "-")}-${kind}.log`);
   writeFileSync(log, `${problem}\n\n${raw}\n\n[stderr]\n${err}`);

@@ -382,8 +382,8 @@ export function allowedClis(meta: Record<string, string>, cfg: Cfg): string[] {
   if (meta.cli && meta.cli !== "auto") return [meta.cli];
   const own = cliPolicy(meta, cfg);
   if (own) return own;
-  if (meta.cli_hint === "claude" || meta.cli_hint === "codex") return [meta.cli_hint];
-  return ["claude", "codex"];
+  if (typeof meta.cli_hint === "string" && AGENT_CLIS.includes(meta.cli_hint)) return [meta.cli_hint];
+  return [...AGENT_CLIS];
 }
 
 /** The order in Settings → Slack / Discord for the tasks that handle their messages (and Discord's digest), else [].
@@ -410,20 +410,20 @@ export function cliPolicy(meta: Record<string, string>, cfg: Cfg): string[] | nu
  *  would narrow allowedClis to a CLI nobody can run, and the task would sit in the inbox forever. */
 export function cliHintPatch(meta: Record<string, string>, per: unknown, suggestion: unknown, available: string[]): Record<string, string> {
   const pinned = meta.cli && meta.cli !== "auto";
-  const hint = suggestion === "claude" || suggestion === "codex" ? suggestion : "";
+  const hint = typeof suggestion === "string" && AGENT_CLIS.includes(suggestion) ? suggestion : "";
   if (pinned || (Array.isArray(per) && per.length) || !hint || !available.includes(hint)) return {};
   return { cli_hint: hint };
 }
 
-/** The agent CLIs Noop can run tasks with; the default is Claude, then Codex. */
-export const AGENT_CLIS = ["claude", "codex"];
+/** The agent CLIs Noop can run tasks with; the default order is Claude, Codex, then Antigravity. */
+export const AGENT_CLIS = ["claude", "codex", "agy"];
 /** The known agent CLIs in a list, in its order, each once. */
 export const cliOrder = (v: unknown): string[] => Array.isArray(v) ? [...new Set(v.map((c) => String(c).trim()))].filter((c) => AGENT_CLIS.includes(c)) : [];
 /** Settings → Slack / Discord `cli`: the CLIs their tasks run on, first choice first; empty = the member's own order.
  *  settings.json written before the app had this setting holds one name: "codex" could still fall back to Claude. */
 export const watchClis = (v: unknown): string[] => (v === "codex" ? ["codex", "claude"] : cliOrder(typeof v === "string" ? [v] : v));
 /** How a CLI is called in the app and in notices. */
-export const cliName = (cli: string) => (cli === "claude" ? "Claude" : cli === "codex" ? "Codex" : cli);
+export const cliName = (cli: string) => (cli === "claude" ? "Claude" : cli === "codex" ? "Codex" : cli === "agy" ? "Antigravity" : cli);
 
 /** The agent CLIs installed on at least one of these hosts, read from their `cli:*` caps. */
 export function fleetClis(caps: string[][]): string[] {

@@ -385,6 +385,11 @@ const CLI_LABELS = (): Record<string, string> => ({
   "codex,claude": "Codex → Claude",
   "claude,codex": "Claude → Codex",
   codex: L("Codex only", "仅 Codex"),
+  agy: L("Antigravity only", "仅 Antigravity"),
+  "agy,claude": "Antigravity → Claude",
+  "claude,agy": "Claude → Antigravity",
+  "agy,codex": "Antigravity → Codex",
+  "codex,agy": "Codex → Antigravity",
 });
 export const cliKey = (clis: string[]) => clis.join(",");
 export const cliLabel = (clis: string[]) => CLI_LABELS()[cliKey(clis)] ?? clis.join(" → ");
