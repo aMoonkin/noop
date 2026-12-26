@@ -1430,6 +1430,21 @@ test("an update overrides local edits, commits and branches, keeping a copy of e
   expect(r.note).toContain("a.ts");
   expect(readFileSync(join(backup, readdirSync(backup)[0]), "utf8")).toContain("+hand edit");
 
+  // untracked files survive reset --hard and can break the release's tests: save them outside and remove them
+  mkdirSync(join(install, "wip"), { recursive: true });
+  writeFileSync(join(install, "stray.spec.ts"), "export {};\n");
+  writeFileSync(join(install, "wip", "notes.txt"), "draft\n");
+  r = await forceToUpstream(install, null, "@{u}", backup);
+  expect(r.ok).toBe(true);
+  expect(r.note).toContain("stray.spec.ts");
+  expect(r.note).toContain("wip/notes.txt");
+  expect(existsSync(join(install, "stray.spec.ts"))).toBe(false);
+  expect(existsSync(join(install, "wip", "notes.txt"))).toBe(false);
+  const savedDir = readdirSync(backup).find((f) => f.endsWith("-untracked"))!;
+  expect(savedDir).toBeTruthy();
+  expect(readFileSync(join(backup, savedDir, "stray.spec.ts"), "utf8")).toBe("export {};\n");
+  expect(readFileSync(join(backup, savedDir, "wip", "notes.txt"), "utf8")).toBe("draft\n");
+
   // a branch with its own commit and an edit: back on main at origin, the branch keeps its commit
   await git(install, "checkout", "-qb", "agent/x");
   writeFileSync(join(install, "a.ts"), "branch work\n");

@@ -1,8 +1,8 @@
 // hub init / install / update — out-of-the-box setup and self-update.
 import { $ } from "bun";
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, win32 } from "node:path";
+import { dirname, join, win32 } from "node:path";
 import { type Cfg, CODE, DATA, HOME_DIR, P, isCloudDeployHost } from "./core";
 import { machineName } from "./machine";
 import { sample } from "./resources";
@@ -214,7 +214,8 @@ function hostLoad(cfg: Cfg): string {
 }
 
 /** Move the checkout at `dir` to `target`, whatever is in the way. Uncommitted edits (staged or not) are saved as a
- *  patch under `backupDir`; commits that `target` lacks stay reachable on a `noop/local-<sha>` branch; then
+ *  patch under `backupDir`; untracked files are copied there and removed so they cannot survive `reset --hard` and
+ *  break the release's tests; commits that `target` lacks stay reachable on a `noop/local-<sha>` branch; then
  *  `switchTo` (when set) is checked out and reset hard to `target`. `note` says what was set aside, empty when nothing. */
 export async function forceToUpstream(dir: string, switchTo: string | null, target: string, backupDir: string): Promise<{ ok: boolean; note: string; from: string; error?: string }> {
   const g = (...a: string[]) => $`git ${a}`.cwd(dir).quiet().nothrow();
@@ -228,6 +229,20 @@ export async function forceToUpstream(dir: string, switchTo: string | null, targ
       writeFileSync(patch, (await g("diff", "--binary", "HEAD")).stdout);
       notes.push(`discarded local edits ${dirty.join(", ")} (saved to ${patch})`);
     } catch { notes.push(`discarded local edits ${dirty.join(", ")} (could not save a patch)`); }
+  }
+  const untracked = (await g("ls-files", "--others", "--exclude-standard", "-z")).stdout.toString().split("\0").filter(Boolean);
+  if (untracked.length) {
+    const list = untracked.length > 5 ? `${untracked.slice(0, 5).join(", ")} (+${untracked.length - 5} more)` : untracked.join(", ");
+    const saved = join(backupDir, `${new Date().toISOString().replace(/[:.]/g, "-")}-${head.slice(0, 7)}-untracked`);
+    try {
+      for (const rel of untracked) {
+        const dest = join(saved, rel);
+        mkdirSync(dirname(dest), { recursive: true });
+        cpSync(join(dir, rel), dest);
+      }
+      for (const rel of untracked) rmSync(join(dir, rel), { recursive: true, force: true });
+      notes.push(`discarded untracked files ${list} (saved to ${saved})`);
+    } catch { notes.push(`left untracked files ${list} in place (could not save them)`); }
   }
   const branch = (await g("rev-parse", "--abbrev-ref", "HEAD")).stdout.toString().trim();
   if (switchTo && branch !== switchTo) {
