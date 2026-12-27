@@ -181,9 +181,10 @@ class ClaudeProcessModel implements Model {
   private spawn(system: string) {
     mkdirSync(BRAIN_DIR, { recursive: true });
     const authEnv = this.account ? accountEnv(this.account) : {};
+    const settingsPath = claudeSettingsPath({ ...process.env, ...authEnv });
     const proc = Bun.spawn([this.cli, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
       "--model", this.model, "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
-      "--no-session-persistence", "--system-prompt", system, ...claudeAuthArgs(authEnv)], { cwd: BRAIN_DIR, stdin: "pipe", stdout: "pipe", stderr: "ignore", env: { ...process.env, ...userSettingsEnv(), ...authEnv } });
+      "--no-session-persistence", "--system-prompt", system, ...userSettingsAuthArgs(authEnv, settingsPath)], { cwd: BRAIN_DIR, stdin: "pipe", stdout: "pipe", stderr: "ignore", env: { ...process.env, ...userSettingsEnv(settingsPath), ...authEnv } });
     return { proc, system };
   }
   /** Spawn the next process now (the daemon calls this at start), so the first message is fast too. */
@@ -679,4 +680,23 @@ export function userSettingsEnv(path = claudeSettingsPath()): Record<string, str
     if (!env || typeof env !== "object") return {};
     return Object.fromEntries(Object.entries(env).filter(([, v]) => typeof v === "string")) as Record<string, string>;
   } catch { return {}; }
+}
+/** `--setting-sources ""` also drops top-level `apiKeyHelper` from ~/.claude/settings.json, causing gateway setups
+ *  authenticated via `apiKeyHelper` to fail with "Not logged in" (and park claude-default on a 1h cooldown) while
+ *  normal `claude -p` runs work. Re-inject `apiKeyHelper` via a `0o600` `--settings` file (never argv, in case the
+ *  helper command embeds an inline token) unless OAuth masking or an explicit API key in `authEnv` overrides it. */
+export function userSettingsAuthArgs(authEnv: Record<string, string | undefined>, path = claudeSettingsPath({ ...process.env, ...authEnv }), dir = BRAIN_DIR): string[] {
+  const mask = claudeAuthArgs(authEnv);
+  if (mask.length) return mask;
+  if (authEnv.ANTHROPIC_API_KEY || authEnv.ANTHROPIC_AUTH_TOKEN) return [];
+  try {
+    const helper = JSON.parse(readFileSync(path, "utf8"))?.apiKeyHelper;
+    if (typeof helper === "string" && helper.trim()) {
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, `claude-helper-${Bun.hash(helper).toString(36)}.json`);
+      writeFileSync(file, JSON.stringify({ apiKeyHelper: helper }), { mode: 0o600 });
+      return ["--settings", file];
+    }
+  } catch {}
+  return [];
 }
