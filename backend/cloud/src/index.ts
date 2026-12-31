@@ -32,6 +32,20 @@ import { ACCOUNT_SECRET, seal, secretProblem, unseal } from "./secrets";
 import { type OAuthState, PENDING_TTL_MS, authorizeUrl, callbackPage, discover, freshTokens, oauthVar, pkceChallenge, randomToken, register, tokenRequest } from "./mcp-oauth";
 import { mcpServers } from "../../../src/state/mcp-servers";
 
+/** The settings view with one save laid over it, until the primary reports it applied. */
+function withSettingsPatch(view: any, patch: any): any {
+  const deep = (a: any, b: any): any => { const o = { ...a }; for (const [k, v] of Object.entries(b ?? {})) o[k] = v && typeof v === "object" && !Array.isArray(v) ? deep(o[k] ?? {}, v) : v; return o; };
+  const next = { ...view, current: deep(view.current ?? {}, patch) };
+  const gh = patch?.github;
+  if (gh && typeof gh === "object") {
+    const effective: any = { ...(next.effective?.github ?? {}) };
+    if (Array.isArray(gh.repos)) next.current.github.repos = effective.repos = [...new Set(gh.repos.map((r: unknown) => String(r).trim().toLowerCase()).filter((r: string) => /^[\w.-]+\/[\w.-]+$/.test(r)))].slice(0, 40);
+    if (typeof gh.default_merge_method === "string") effective.default_merge_method = gh.default_merge_method;
+    next.effective = { ...next.effective, github: effective };
+  }
+  return next;
+}
+
 const b64 = (t: string) => btoa(String.fromCharCode(...new TextEncoder().encode(t)));
 async function cfMail(binding: SendEmail, from: string, to: string, subject: string, text: string, html?: string) {
   const raw = [`From: Noop <${from}>`, `To: ${to}`, `Subject: =?UTF-8?B?${b64(subject)}?=`,
@@ -68,7 +82,7 @@ const MAX_MEDIA = 30_000_000;
 const STALE_MS = 3 * 60_000;
 // Free-plan budget (backend/cloud/src/budget.ts): every request and every row read/written is metered below.
 const SHEDDABLE = new Set(["system", "daemon", "notice"]);
-const HOT = new Set(["status", "host_seen"]), HOT_PERSIST_MS = 5 * 60_000;
+const HOT = new Set(["status", "host_seen", "prs"]), HOT_PERSIST_MS = 5 * 60_000;
 const CODE_TTL = 10 * 60_000, CODE_TRIES = 5, RESEND_MS = 60_000, SENDS_PER_HOUR = 10, SEEN_EVERY = 3600_000;
 // Wrong code guesses are capped per UTC day across every code (authcode.ts: 31^8 codes), so guessing can't add up over
 // weeks. Past the cap nobody can verify until 00:00 UTC — a lockout, not a way in.
@@ -180,6 +194,12 @@ export const routeKey = (req: Request) => {
 };
 
 type Ev = { id: string; ts: string; from: string; kind: string; text: string; ref?: string; [k: string]: unknown };
+
+/** The base branch and review the app showed at the press: the host may read the message much later. */
+const prSeen = (b: { baseRef?: unknown; ledgerSeen?: unknown }) => ({
+  ...(typeof b.baseRef === "string" && b.baseRef ? { baseRef: b.baseRef.slice(0, 250) } : {}),
+  ...(typeof b.ledgerSeen === "string" ? { ledgerSeen: b.ledgerSeen.slice(0, 200) } : {}),
+});
 
 export class Hub extends DurableObject<Env> {
   sql: SqlStorage;
@@ -534,6 +554,12 @@ export class Hub extends DurableObject<Env> {
   /** Owner clients that asked for status frames (?v=2) get the dashboard pushed instead of polling for it. */
   pushStatus() {
     const s = JSON.stringify({ $status: this.statusView() });
+    for (const ws of this.ctx.getWebSockets("v2")) try { ws.send(s); } catch {}
+  }
+  pushPrs() {
+    const prs = this.get("prs");
+    if (!prs) return;
+    const s = JSON.stringify({ $prs: prs });
     for (const ws of this.ctx.getWebSockets("v2")) try { ws.send(s); } catch {}
   }
 
@@ -897,6 +923,72 @@ export class Hub extends DurableObject<Env> {
     }
 
     if (p === "/api/status") return json(this.statusView());
+    if (p === "/api/prs" && m === "GET") return json(this.get("prs") ?? { items: [], repos: [], updatedAt: "", ops: [] });
+    if (p === "/api/prs/refresh" && m === "POST") {
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const b = (await req.json().catch(() => ({}))) as { force?: unknown; repo?: unknown };
+      const repo = typeof b.repo === "string" && /^[\w.-]+\/[\w.-]+$/.test(b.repo.trim()) ? b.repo.trim().toLowerCase() : "";
+      this.toInbox({ type: "pr_refresh", force: b.force === true, ...(repo ? { repo } : {}) });
+      return json({ ok: true, queued: true });
+    }
+    if (p === "/api/prs/detail" && m === "POST") {
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown };
+      const repo = String(b.repo ?? "").trim().toLowerCase(), number = Number(b.number);
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0)
+        return json({ error: "repo and number required" }, 400);
+      this.toInbox({ type: "pr_detail", repo, number });
+      return json({ ok: true, queued: true });
+    }
+    if (p === "/api/prs/merge" && m === "POST") {
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown; headSha?: unknown; method?: unknown; subject?: unknown; body?: unknown; title?: unknown; deleteBranch?: unknown; baseRef?: unknown; ledgerSeen?: unknown };
+      const repo = String(b.repo ?? "").trim().toLowerCase(), number = Number(b.number), headSha = String(b.headSha ?? "").trim();
+      const method = typeof b.method === "string" && ["squash", "merge", "rebase"].includes(b.method) ? b.method : undefined;
+      const subject = typeof b.subject === "string" ? b.subject.trim().slice(0, 256) : "";
+      const body = typeof b.body === "string" ? b.body.slice(0, 8000) : undefined;
+      const title = typeof b.title === "string" ? b.title.trim().slice(0, 256) : "";
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0 || !/^[0-9a-f]{7,40}$/i.test(headSha))
+        return json({ error: "repo, number and headSha required" }, 400);
+      const opId = `merge:${repo}#${number}:${Date.now()}`;
+      this.toInbox({ type: "pr_merge", repo, number, headSha, ...(method ? { method } : {}), ...(subject ? { subject } : {}), ...(body !== undefined ? { body } : {}), ...(title ? { title } : {}), ...prSeen(b), deleteBranch: b.deleteBranch === true, opId });
+      return json({ ok: true, queued: true, opId });
+    }
+    if (p === "/api/prs/title" && m === "POST") {
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown; title?: unknown };
+      const repo = String(b.repo ?? "").trim().toLowerCase(), number = Number(b.number);
+      const title = typeof b.title === "string" ? b.title.trim().slice(0, 256) : "";
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0 || !title)
+        return json({ error: "repo, number and title required" }, 400);
+      const opId = `title:${repo}#${number}:${Date.now()}`;
+      this.toInbox({ type: "pr_title", repo, number, title, opId });
+      return json({ ok: true, queued: true, opId });
+    }
+    if (p === "/api/prs/override" && m === "POST") {
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown; status?: unknown; reason?: unknown; dispatchFix?: unknown };
+      const repo = String(b.repo ?? "").trim().toLowerCase(), number = Number(b.number);
+      const status = b.status === "approved" || b.status === "changes_requested" ? b.status : "";
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0 || !status)
+        return json({ error: "repo, number and status required" }, 400);
+      const opId = `override:${repo}#${number}:${Date.now()}`;
+      this.toInbox({ type: "pr_override", repo, number, status, reason: typeof b.reason === "string" ? b.reason.slice(0, 800) : "", dispatchFix: b.dispatchFix === true, opId });
+      return json({ ok: true, queued: true, opId });
+    }
+    if (p === "/api/prs/action" && m === "POST") {
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown; action?: unknown; note?: unknown; headSha?: unknown; baseRef?: unknown; ledgerSeen?: unknown };
+      const repo = String(b.repo ?? "").trim().toLowerCase(), number = Number(b.number);
+      const allowed = new Set(["resolve_conflict", "resolve_conflict_and_merge", "followup_stale", "review", "fix_ci", "cancel_merge", "custom"]);
+      const action = typeof b.action === "string" && allowed.has(b.action) ? b.action : "";
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0 || !action)
+        return json({ error: "repo, number and action required" }, 400);
+      const opId = `action:${action}:${repo}#${number}:${Date.now()}`;
+      this.toInbox({ type: "pr_action", repo, number, action, note: typeof b.note === "string" ? b.note.slice(0, 1200) : "",
+        ...(typeof b.headSha === "string" && /^[0-9a-f]{40}$/i.test(b.headSha) ? { headSha: b.headSha } : {}), ...prSeen(b), opId });
+      return json({ ok: true, queued: true, opId });
+    }
 
     // IP allow-list (HUB_ALLOW_IPS) from the app: the owner edits, the primary writes [cloud] allow_ips and the secret
     if (p === "/api/allow-ips" && m === "GET") return json(this.allowView(req));
@@ -1040,9 +1132,26 @@ export class Hub extends DurableObject<Env> {
     if (p === "/api/settings" && m === "PUT") {
       const patch = await req.json();
       this.toInbox({ type: "settings", patch });
-      const view = this.get("settings") ?? { current: {} };
-      const deep = (a: any, b: any): any => { const o = { ...a }; for (const [k, v] of Object.entries(b ?? {})) o[k] = v && typeof v === "object" && !Array.isArray(v) ? deep(o[k] ?? {}, v) : v; return o; };
-      view.current = deep(view.current ?? {}, patch);
+      const view = withSettingsPatch(this.get("settings") ?? {}, patch);
+      if (Array.isArray((patch as any)?.github?.repos)) {
+        const repos: string[] = view.effective.github.repos;
+        const allowed = new Set(repos);
+        const curPrs = this.get("prs");
+        if (curPrs && typeof curPrs === "object") {
+          const nextUpdatedAt: Record<string, string> = {};
+          for (const [k, v] of Object.entries((curPrs.repoUpdatedAt ?? {}) as Record<string, string>)) {
+            if (allowed.has(k)) nextUpdatedAt[k] = v;
+          }
+          const nextPrs = {
+            ...curPrs,
+            repos,
+            items: Array.isArray(curPrs.items) ? curPrs.items.filter((x: any) => allowed.has(String(x?.repo ?? "").toLowerCase())) : [],
+            repoUpdatedAt: nextUpdatedAt,
+          };
+          this.set("prs", nextPrs);
+          this.pushPrs();
+        }
+      }
       this.set("settings", view);
       if (patch && typeof patch === "object" && "media_days" in patch) this.pruneMedia(true);
       return json(view);
@@ -1080,13 +1189,26 @@ export class Hub extends DurableObject<Env> {
       return json(this.append(e));
     }
     if (p === "/api/host/state" && m === "PUT") {
-      const { status, settings } = (await req.json()) as { status?: unknown; settings?: unknown };
+      const { status, settings, inbox } = (await req.json()) as { status?: unknown; settings?: unknown; inbox?: number };
       // over budget the dashboard refreshes at most every 10 minutes
       const shed = this.level() === "shed" && Date.now() - (this.flushed.get("status_at") ?? 0) < 10 * 60_000;
       if (status && !shed) { this.flushed.set("status_at", Date.now()); this.set("status", status); this.mcp.onChanged(["noop://status"]); this.pushStatus(); }
-      if (settings) this.set("settings", settings);
+      if (settings) {
+        // The primary works through its inbox in order, so this snapshot can be older than a save still waiting there
+        // (`inbox`: the last item it handled). Lay those saves over it, or the owner's edits snap back until their turn.
+        const waiting = this.sql.exec("SELECT json FROM inbox WHERE seq > ? ORDER BY seq", Number(inbox) || this.acked).toArray().map((r) => JSON.parse(r.json as string));
+        this.set("settings", waiting.filter((it) => it.type === "settings").reduce((v, it) => withSettingsPatch(v, it.patch), settings));
+      }
       this.touchHost();
       // watchers: owner clients connected right now. With none, the primary skips live-activity-only refreshes.
+      return json({ ok: true, watchers: this.ctx.getWebSockets("owner").length, level: this.level() });
+    }
+    if (p === "/api/host/prs" && m === "PUT") {
+      if (who !== "machine") return json({ error: "forbidden" }, 403);
+      const prs = await req.json();
+      const shed = this.level() === "shed" && Date.now() - (this.flushed.get("prs_at") ?? 0) < 10 * 60_000;
+      if (!shed) { this.flushed.set("prs_at", Date.now()); this.set("prs", prs); this.pushPrs(); }
+      this.touchHost();
       return json({ ok: true, watchers: this.ctx.getWebSockets("owner").length, level: this.level() });
     }
     if (p === "/api/host/stream") { // the daemon's hibernating socket: a nudge per inbox item instead of a long-poll

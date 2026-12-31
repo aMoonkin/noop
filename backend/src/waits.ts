@@ -1,7 +1,7 @@
 // Wait tiers, routine silence and merge cards: pure rules the daemon applies (kept here so they are unit-tested).
 
 /** A wait on a person (owner clicks merge, answers a card, publishes by hand) vs. a wait on a machine (CI, a deploy). */
-import { L } from "./core";
+import { type HostBeat, L, matches, reqList } from "./core";
 
 /** event: a days-long external event (a stable release, someone else merging upstream); wait_check wakes it, the clock is a daily fallback. */
 export type WaitKind = "human" | "ci" | "event";
@@ -20,6 +20,17 @@ export function waitKind(res: { wait_kind?: string; waiting_on?: string }): Wait
   return HUMAN.test(on) ? "human" : "ci";
 }
 
+/** What a parked task waits for, picked by the agent; `tools/fleet-metrics.py` in the hub counts hours by it. When a
+ *  task wakes follows `wait_kind`, except for `time`: nothing outside will ever wake that one (`waitMeta`). */
+export const WAIT_REASONS = ["person", "machine", "ci", "task", "time"] as const;
+export type WaitReason = (typeof WAIT_REASONS)[number];
+/** The reason a result gave, or undefined when it is missing or not one of the five: the metrics count those apart
+ *  instead of guessing here. */
+export function waitReason(res: { wait_reason?: unknown }): WaitReason | undefined {
+  const said = String(res.wait_reason ?? "").trim().toLowerCase();
+  return WAIT_REASONS.find((r) => r === said);
+}
+
 /** Clock fallback for an event wait: the agent's expected date (wait_until) within 30 days, else 24 hours. */
 export const EVENT_FALLBACK_MIN = 24 * 60;
 
@@ -33,10 +44,40 @@ export const CHECKED_FALLBACK_MIN = 120;
 export const MAX_WAKES = 6;
 export const tooManyWakes = (wakes: number) => wakes > MAX_WAKES;
 
-/** A human wait has no deadline: it wakes only on an event (its wait_check changes, the owner answers or writes). */
-export function waitMeta(res: { wait_kind?: string; waiting_on?: string; wait_minutes?: number; wait_check?: string; wait_until?: string }, now = Date.now()) {
+/** A task that only ran out of its own time is queued again after this long. */
+export const RESUME_MIN = 5;
+
+/** Checks that exit 0 while the work still runs (its process is there, its file is not); any other exits 0 once its condition holds. */
+const WHILE_RUNNING = /^(?:(?:pgrep|ps|kill -0|systemctl (?:--user )?is-active)\b|(?:test|\[) ! -)/;
+const WATCHES_RUN = /\b(?:pgrep|ps|kill -0|is-active)\b|! (?:test |\[ )?-/;
+/** The check had nothing left to wait for when its task parked, going by its baseline ("<exit code> <command>", cli.ts
+ *  `parkedWaitBase`): it will not change, so it must not hold the task. In doubt it is not over: no baseline (the check
+ *  timed out), or several commands of which one watches something that runs. */
+function checkIsOver(base: string | undefined): boolean {
+  const [, code, line] = base?.match(/^(-?\d+) ([\s\S]*)$/) ?? [];
+  if (code === undefined) return false;
+  const cmd = line.replace(/'[^']*'|"[^"]*"/g, "").replace(/\d*&?>+&?\s*\S+/g, "").replace(/\s+/g, " ").trim();
+  if (/[|&;]/.test(cmd)) return code === "0" && !WATCHES_RUN.test(cmd);
+  const bare = cmd.replace(/^! /, "");
+  const zeroIsOver = WHILE_RUNNING.test(bare) === (bare !== cmd);
+  return (code === "0") === zeroIsOver;
+}
+
+type ParkedWait = { kind: WaitKind; wake_at: string | undefined; minutes: number; /** Goes on by the clock alone: its wait_check has nothing to tell. */ resumes?: true };
+
+/** A human wait has no deadline: it wakes only on an event (its wait_check changes, the owner answers or writes).
+ *  `base`: what wait_check returned when the task parked. */
+export function waitMeta(res: { wait_kind?: string; wait_reason?: unknown; waiting_on?: string; wait_minutes?: number; wait_check?: string; wait_until?: string }, now = Date.now(), base?: string): ParkedWait {
+  if (waitReason(res) === "time") { // nothing outside: agents call it event or human, and it then slept a day or for good (T-18175)
+    const wake = (kind: WaitKind, at: number) => ({ kind, wake_at: new Date(at).toISOString(), minutes: Math.round((at - now) / 60_000) });
+    const until = Date.parse(res.wait_until ?? "");
+    if (until > now) return wake("event", Math.min(until, now + 30 * 86_400_000));
+    if (!res.wait_check || checkIsOver(base)) return { ...wake("ci", now + RESUME_MIN * 60_000), resumes: true };
+    // its own background work: the check wakes it when that ends, the clock only if it never does. A date to come is a set time.
+    if (!/(?:\$\(|`)\s*(?:\/bin\/)?date\b/.test(res.wait_check)) return wake("ci", now + CHECKED_FALLBACK_MIN * 60_000);
+  }
   const kind = waitKind(res);
-  if (kind === "human") return { kind, wake_at: undefined as string | undefined, minutes: 0 };
+  if (kind === "human") return { kind, wake_at: undefined, minutes: 0 };
   if (kind === "event") {
     const until = Date.parse(res.wait_until ?? "");
     const at = until > now + 60 * 60_000 && until < now + 30 * 86_400_000 ? until : now + EVENT_FALLBACK_MIN * 60_000;
@@ -111,3 +152,23 @@ export const sameWaitAgain = (meta: { resumed?: string; waiting_on?: string; wak
 
 /** Capabilities only a specific machine has: a followup that needs one is a check the fleet can still run elsewhere. */
 export const VERIFY_CAP = /^(os:macos|os:windows|windows-vm|ios|android)$/;
+
+/** Three moves are plenty to find the machine that has the login; more is a task going round in circles. */
+const MAX_MOVES = 3;
+
+/** Where an approved task that returned "waiting" with `move_to` continues, or why it stays. Undefined: it did not ask, or
+ *  holds no approval, and then a followup does the same job. A machine that sleeps between two heartbeats is fine, the task
+ *  queues for it; one not seen for a day may be gone for good, and nothing would ever take the task there. */
+export function moveTarget(meta: Record<string, string | undefined>, res: { status: string; move_to?: unknown }, from: string, workers: HostBeat[], now = Date.now()):
+  { host: string; requires: string } | { refused: string } | undefined {
+  const to = typeof res.move_to === "string" ? res.move_to.trim().replace(/^host:/, "") : "";
+  if (res.status !== "waiting" || !to || !meta.gate_override) return undefined;
+  if (to === from) return { refused: `it already runs on ${to}` };
+  const target = workers.find((h) => h.host === to);
+  if (!target) return { refused: `no machine named "${to}" runs tasks` };
+  if (!(now - Date.parse(target.seen) < 24 * 3600_000)) return { refused: `${to} has not been online for a day` };
+  if (Number(meta.moves ?? 0) >= MAX_MOVES) return { refused: `it has moved ${MAX_MOVES} times already` };
+  const requires = reqList(meta.requires).filter((r) => !r.startsWith("host:")).join(","); // the old pin would leave it on no machine
+  const caps = [...target.caps, ...Object.keys(target.paused ?? {})];
+  return matches({ ...meta, host: to, requires } as Record<string, string>, caps) ? { host: to, requires } : { refused: `${to} lacks what this task requires` };
+}

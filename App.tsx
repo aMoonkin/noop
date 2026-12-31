@@ -4,6 +4,7 @@
 // sidebar + toolbar layout; sized up for reading a chat all day (16 pt text, 40 pt controls).
 import { composerBeam } from "./src/ui/composer-beam";
 import { L, lang, LANG_KEY, LANGS } from "./src/state/i18n";
+import { followLang } from "./src/state/interface-locale";
 
 /** A sender's name in the current language (agents localized, others without the @host). */
 const displayName = (from: string): string => agentDisplayName(from, lang() === "zh");
@@ -41,13 +42,13 @@ import {
   windowSize, token, openUrl, keyboardFrame, Keyboard, Picker, Clipboard, Notifications } from "nsh";
 import { Speech } from "nsh-extra";
 import fs from "fs/promises";
-import type { InputRef, InputStyle, JSX, ScrollRef, ViewStyle } from "nsh";
+import type { InputRef, InputStyle, JSX, ScrollRef, ViewRef, ViewStyle } from "nsh";
 import type { SpeechSession } from "nsh-extra";
-import { AlertDialog, Popover, Carousel, CarouselContent, CarouselItem, CarouselNext, CarouselPrevious, Toast, ToastStack, Button as BaseButton, ContextMenu, Dialog, Menu, MenuItem, Submenu, Input, NavPage, NavStack, NumberInput, Radio, RadioGroup, Scrollbar, Sheet, TextView, createNavStack, type MarkdownExtension, type TextViewBlock, type TextViewClasses, type TextViewCustomNode, type TextViewInline } from "nsh/base";
+import { Popover, Carousel, CarouselContent, CarouselItem, CarouselNext, CarouselPrevious, Toast, ToastStack, Button as BaseButton, ContextMenu, Dialog, Menu, MenuItem, Submenu, Input, NavPage, NavStack, NumberInput, Radio, RadioGroup, Scrollbar, Sheet, TextView, createNavStack, type MarkdownExtension, type TextViewBlock, type TextViewClasses, type TextViewCustomNode, type TextViewInline } from "nsh/base";
 // MenuButton through the namespace: runtimes before NSH's native iOS controls (longbridge/nsh#1736) lack the export, and
 // a missing named import would fail to link. Without it iOS keeps the drawn menu.
 import * as nshBase from "nsh/base";
-import { FileDialog, isAvailable as hasWindow, titleBar, currentWindow } from "nsh/desktop";
+import { isAvailable as hasWindow, titleBar, currentWindow, Window, type WindowRef } from "nsh/desktop";
 import { checkForPackage, checkForUpdate, downloadPackage, downloadUpdate, installAndRestart, restartToPackage, runningPackage } from "nsh/updater";
 // shellInfo through the namespace: runtimes older than it lack the export, and a missing named import would fail to link
 import * as nshUpdater from "nsh/updater";
@@ -66,6 +67,10 @@ import { attachmentName, docTitle, isDoc, isImage, recentDocs } from "./src/stat
 import logoDark from "./assets/logo/logo-dark.png";
 import logoLight from "./assets/logo/logo-light.png";
 import { parseHubMarkdown, wideTables } from "./src/state/markdown";
+import { dialogLayer, layers, showAlert } from "./src/state/layers";
+import { VIDEO } from "./src/state/markdown-media";
+import { MarkdownImage, MarkdownVideo } from "./src/ui/markdown-media";
+import { MediaMenu, MediaViewer, openMedia } from "./src/ui/media-viewer";
 import { messageTags, taskTagId } from "./src/state/message-tags";
 import { type Channel, channelDigest, sortChannels } from "./src/state/channels";
 import { isRead, markRead, unreadEvents, toggleMessageRead, type MessageReadState as ReadState } from "./src/state/read";
@@ -74,26 +79,42 @@ import { setupAppMenu, type MenuChat } from "./src/state/app-menu";
 import { createTimelineWindow } from "./src/state/timeline";
 import { ShellUpdate } from "./src/overlays/shell-update";
 import { CHECK_EVERY_MS, createUpdates, shellLine, type ShellInfo, type ShellUpdateState, type UpdateState } from "./src/state/update";
+import { PrsPage, type PrsBar, type PrsHubBridge } from "./src/prs/PrsPage";
+import { forgetPrRows, PrRows, type PrRowsHost } from "./src/prs/PrRows";
+import { createPrMerge, PrMergeDialog, tellPrOp } from "./src/prs/merge";
+import { prCounts, type PrSnapshot } from "./src/state/prs";
 import {
   alpha,
+  clearGlassPill,
   colors,
   focusRing,
   fieldFocus,
   hovered,
+  FormSheet,
+  type FormSheetAction,
   Icon,
   type IconName,
   isDark,
+  noBackdropBlur,
+  macPaneFill,
+  macWindowBase,
+  paneGlassEdge,
   radius,
   scrollbarTheme,
+  selectedGlass,
   Spinner,
+  toastGlassSurface,
   tints,
   Tooltip,
   Badge,
   Button,
+  CloseButton,
+  composerField,
   composerGlass,
+  composerRow,
   corner,
   controlFont,
-  seeThrough,
+  cardFill,
   edge,
   fill,
   menuGlass,
@@ -127,8 +148,11 @@ import {
   SettingsGroup,
   cardEdge,
   SettingsItem,
+  SettingsRow,
+  SettingsNavPill,
   SettingsChoices,
   SettingsTile,
+  sidebarBevel,
   type TileColor,
   NumberField,
   CodeField,
@@ -138,6 +162,7 @@ import {
   leading,
   Segmented,
   tileColors,
+  usesFormSheet,
 } from "./src/ui";
 import {
   answeredIds,
@@ -289,29 +314,48 @@ async function loadConfig(): Promise<Boot> {
 }
 
 /** Where the real session waits while the owner looks around the demo, so one tap brings it back. */
-const REAL = { url: "hub.real.url", token: "hub.real.token" };
+const REAL = { url: "hub.real.url", token: "hub.real.token", email: "hub.real.email" };
+/** Whether a real session is currently parked while viewing Demo (reactive so Settings labels stay accurate). */
+const parkedRealUrl = signal<string | null>(null);
+/** When toggling Demo from inside Settings, reopen Settings on the same tab right after the hub swaps. */
+let reopenSettingsTab: SettingsTab | null = null;
 /** Set by App: swaps the connected hub without going through the login screen. */
 let switchHub: (c: Config) => void = () => {};
-/** Signed in: park the real session and open the on-device demo. In the demo: restore the parked session. */
-async function toggleDemo(cur: Config) {
+/** Signed in: park the real session and open the on-device demo. In the demo: restore the parked session (or sign in). */
+async function toggleDemo(cur: Config, opts?: { keepSettingsTab?: SettingsTab; onNeedLogin?: () => void }) {
   if (isDemo(cur.url)) {
     const url = await Storage.getItem(REAL.url);
     const token = await Storage.getItem(REAL.token);
-    if (!url || !token) return;
+    const savedEmail = await Storage.getItem(REAL.email);
+    if (!url || !token) {
+      opts?.onNeedLogin?.();
+      return;
+    }
     await Storage.removeItem(REAL.url);
     await Storage.removeItem(REAL.token);
+    await Storage.removeItem(REAL.email);
+    parkedRealUrl.set(null);
     await Storage.setItem(KEYS.url, url);
     await Storage.setItem(KEYS.token, token);
+    if (savedEmail) await Storage.setItem(KEYS.email, savedEmail);
+    reopenSettingsTab = opts?.keepSettingsTab ?? null;
     switchHub({ url, token });
   } else {
+    const savedEmail = await Storage.getItem(KEYS.email);
     await Storage.setItem(REAL.url, cur.url);
     await Storage.setItem(REAL.token, cur.token);
+    if (savedEmail) await Storage.setItem(REAL.email, savedEmail);
+    parkedRealUrl.set(cur.url);
     await Storage.setItem(KEYS.url, DEMO_URL);
     await Storage.setItem(KEYS.token, DEMO_TOKEN);
+    reopenSettingsTab = opts?.keepSettingsTab ?? null;
     switchHub({ url: DEMO_URL, token: DEMO_TOKEN });
   }
 }
-const demoLabel = (cur: Config) => (isDemo(cur.url) ? L("Back to my hub", "回到我的服务器") : L("Switch to demo", "切换到演示"));
+const demoLabel = (cur: Config) =>
+  isDemo(cur.url)
+    ? (parkedRealUrl() ? L("Back to my hub", "切回正式账号") : L("Sign in to live account", "登录正式账号"))
+    : L("Switch to Demo", "切换到 Demo");
 
 type Conn = "connecting" | "live" | "offline" | "unauthorized" | "blocked";
 /** The Worker's IP allow-list (HUB_ALLOW_IPS) turned this device away; `ip` is its address as the Worker saw it. */
@@ -328,15 +372,123 @@ const STALE_AFTER = 60_000;
 function createHub(cfg: Config) {
   const events = signal<HubEvent[]>([]);
   const status = signal<Status | null>(null);
+  const prs = signal<PrSnapshot>({ items: [], repos: [], updatedAt: "", ops: [] });
   const conn = signal<Conn>("connecting");
   const blockedIp = signal("");
   const loaded = signal(false);
   const headers = { Authorization: `Bearer ${cfg.token}`, "Content-Type": "application/json" };
+  const prsCacheKey = `hub.prs.cache:${cfg.url}`;
   let disposed = false;
   let socket: Socket | null = null;
   let retry: ReturnType<typeof setTimeout> | undefined;
+  let prsRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+  const detailInflight = new Set<string>();
+  const pendingPrOps = signal<Record<string, { kind: "merge" | "override"; at: number; opId?: string }>>({});
+  const prOpSettled = signal<{ prId: string; kind: "merge" | "override"; ok: boolean; gone?: boolean; message: string; at: number } | null>(null);
   let failures = 0;
   let lastFrame = 0;
+
+  /** Presses the host has answered for, or has not in time, no longer hold their PR. */
+  function settlePrOps(next: PrSnapshot) {
+    const pending = untracked(pendingPrOps);
+    const ids = Object.keys(pending);
+    if (ids.length) {
+      const nowMs = Date.now();
+      let changed = false;
+      const remaining: Record<string, { kind: "merge" | "override"; at: number; opId?: string }> = { ...pending };
+      for (const id of ids) {
+        const entry = pending[id];
+        const op = (next.ops ?? []).find((o) =>
+          o.prId === id && o.kind === entry.kind
+          && (entry.opId ? o.id === entry.opId : (Date.parse(o.at) || 0) >= entry.at - 5_000),
+        );
+        const gone = !next.items.some((x) => x.id === id);
+        if (op?.state === "error") {
+          delete remaining[id];
+          changed = true;
+          prOpSettled.set({ prId: id, kind: entry.kind, ok: false, message: op.message || L("Operation failed.", "操作失败。"), at: nowMs });
+        } else if (op?.state === "done" || (entry.kind === "merge" && gone)) {
+          delete remaining[id];
+          changed = true;
+          prOpSettled.set({
+            prId: id,
+            kind: entry.kind,
+            ok: true,
+            gone,
+            message: op?.message || (entry.kind === "merge" ? L(`Merged ${id}`, `已合并 ${id}`) : L(`Updated ${id}`, `已更新 ${id}`)),
+            at: nowMs,
+          });
+        } else if (nowMs - entry.at > 90_000 && entry.kind === "merge" && next.items.some((x) => x.id === id && x.merge)) {
+          // several presses wait for each other: the host has the request and its own state shows from here on
+          delete remaining[id];
+          changed = true;
+        } else if (nowMs - entry.at > 90_000) {
+          delete remaining[id];
+          changed = true;
+          prOpSettled.set({
+            prId: id,
+            kind: entry.kind,
+            ok: false,
+            message: entry.kind === "merge"
+              ? L(`Merge timed out for ${id}. Check host status or refresh.`, `${id} 合并超时，请检查主机状态或刷新确认。`)
+              : L(`Review update timed out for ${id}. Check host status or refresh.`, `${id} 状态改判超时，请检查主机状态或刷新确认。`),
+            at: nowMs,
+          });
+        }
+      }
+      if (changed) pendingPrOps.set(remaining);
+    }
+  }
+
+  function applyPrs(next: PrSnapshot, fromServer = true) {
+    if (prsRefreshTimer) { clearTimeout(prsRefreshTimer); prsRefreshTimer = undefined; }
+    if (fromServer) settlePrOps(next);
+    prs.set(next);
+    if (!isDemo(cfg.url)) {
+      try {
+        void Storage.setItem(prsCacheKey, JSON.stringify({ ...next, refreshing: false }));
+      } catch {
+        /* ignore quota / storage errors */
+      }
+    }
+  }
+
+  function markPrOpPending(prId: string, kind: "merge" | "override", opId?: string) {
+    const cur = untracked(pendingPrOps);
+    const prev = cur[prId];
+    const at = prev && prev.kind === kind ? prev.at : Date.now();
+    pendingPrOps.set({ ...cur, [prId]: { kind, at, ...(opId ? { opId } : prev?.kind === kind && prev.opId ? { opId: prev.opId } : {}) } });
+    // no list comes from a host that is away
+    setTimeout(() => { if (!disposed) settlePrOps(untracked(prs)); }, 91_000);
+  }
+
+  function clearPrOpPending(prId: string) {
+    const cur = untracked(pendingPrOps);
+    if (!(prId in cur)) return;
+    const next = { ...cur };
+    delete next[prId];
+    pendingPrOps.set(next);
+  }
+
+  function patchPrOptimistic(prId: string, patch: Partial<PrSnapshot["items"][number]>) {
+    const cur = untracked(prs);
+    applyPrs({ ...cur, items: cur.items.map((x) => (x.id === prId ? { ...x, ...patch } : x)) }, false);
+  }
+
+  // Local-first offline cache: hydrate immediately on startup before the network answers
+  if (!isDemo(cfg.url)) {
+    void Storage.getItem(prsCacheKey).then((raw) => {
+      if (disposed || !raw) return;
+      try {
+        const cached = JSON.parse(raw) as PrSnapshot;
+        if (Array.isArray(cached.items) && !untracked(prs).updatedAt) {
+          prs.set({ ...cached, refreshing: false });
+        }
+      } catch {
+        /* corrupt cache */
+      }
+    }).catch(() => {});
+  }
 
   const last = () => {
     const evs = untracked(events);
@@ -369,6 +521,111 @@ function createHub(cfg: Config) {
     }
   }
 
+  async function loadPrs() {
+    try {
+      const r = await hubFetch(`${cfg.url}/api/prs`, { headers });
+      if (r.ok) {
+        const snap = (await r.json()) as PrSnapshot;
+        // Don't clobber a populated local-first cache with an empty cold-start Worker snapshot
+        if (snap.updatedAt || !untracked(prs).items.length) applyPrs(snap);
+      } else if (r.status === 404) {
+        prs.update((p) => ({
+          ...p,
+          refreshing: false,
+          error: L(
+            "This hub doesn't support Pull Requests yet. Deploy the updated Worker & restart the primary host.",
+            "当前连接的服务端尚未支持 Pull Requests 接口，请部署新版云端 Worker 并更新主机服务。",
+          ),
+        }));
+      }
+    } catch {
+      /* offline: keep local-first cached snapshot intact */
+    }
+  }
+
+  async function refreshPrs(force = false, repo?: string) {
+    if (prsRefreshTimer) clearTimeout(prsRefreshTimer);
+    prs.update((p) => ({ ...p, refreshing: true, error: undefined }));
+    // Safety valve: never leave the UI stuck on a spinner if primary is offline or throttled
+    prsRefreshTimer = setTimeout(() => {
+      prsRefreshTimer = undefined;
+      if (!disposed) prs.update((p) => (p.refreshing ? { ...p, refreshing: false } : p));
+    }, 20_000);
+    try {
+      const r = await hubFetch(`${cfg.url}/api/prs/refresh`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ force, ...(repo ? { repo } : {}) }),
+      });
+      if (r.ok) {
+        const data = (await r.json()) as PrSnapshot & { queued?: boolean };
+        if (Array.isArray(data.items)) applyPrs(data);
+        else if (!data.queued) await loadPrs();
+      } else if (r.status === 404) {
+        if (prsRefreshTimer) { clearTimeout(prsRefreshTimer); prsRefreshTimer = undefined; }
+        prs.update((p) => ({
+          ...p,
+          refreshing: false,
+          error: L(
+            "This hub doesn't support Pull Requests yet. Deploy the updated Worker & restart the primary host.",
+            "当前连接的服务端尚未支持 Pull Requests 接口，请部署新版云端 Worker 并更新主机服务。",
+          ),
+        }));
+      } else {
+        if (prsRefreshTimer) { clearTimeout(prsRefreshTimer); prsRefreshTimer = undefined; }
+        const body = (await r.json().catch(() => ({}))) as { error?: string };
+        prs.update((p) => ({ ...p, refreshing: false, error: body.error || `HTTP ${r.status}` }));
+      }
+    } catch (e) {
+      if (prsRefreshTimer) { clearTimeout(prsRefreshTimer); prsRefreshTimer = undefined; }
+      prs.update((p) => ({ ...p, refreshing: false, error: e instanceof Error ? e.message : String(e) }));
+    }
+  }
+
+  async function loadPrDetail(repo: string, number: number) {
+    const key = `${repo.toLowerCase()}#${number}`;
+    if (detailInflight.has(key)) return;
+    detailInflight.add(key);
+    try {
+      const r = await hubFetch(`${cfg.url}/api/prs/detail`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ repo, number }),
+      });
+      if (r.ok) {
+        const data = (await r.json()) as { item?: PrSnapshot["items"][number] };
+        if (data.item) {
+          const cur = untracked(prs);
+          const next: PrSnapshot = {
+            ...cur,
+            items: cur.items.map((x) => (x.id === data.item!.id ? data.item! : x)),
+          };
+          applyPrs(next);
+        }
+      }
+    } catch {
+      /* offline or unsupported hub — gracefully degrade to Tier-1 data */
+    } finally {
+      setTimeout(() => detailInflight.delete(key), 15_000);
+    }
+  }
+
+  function setPrRepos(repos: string[]) {
+    const clean = [...new Set(repos.map((r) => r.trim().toLowerCase()).filter(Boolean))];
+    const allowed = new Set(clean);
+    const cur = untracked(prs);
+    const nextUpdatedAt: Record<string, string> = {};
+    for (const [k, v] of Object.entries(cur.repoUpdatedAt ?? {})) {
+      if (allowed.has(k)) nextUpdatedAt[k] = v;
+    }
+    applyPrs({
+      ...cur,
+      repos: clean,
+      items: cur.items.filter((x) => allowed.has(x.repo.toLowerCase())),
+      repoUpdatedAt: nextUpdatedAt,
+    });
+  }
+
   function stream() {
     if (disposed || untracked(conn) === "unauthorized") return;
     const ws = openSocket(wsUrl(cfg.url, cfg.token));
@@ -378,13 +635,15 @@ function createHub(cfg: Config) {
       lastFrame = Date.now();
       conn.set("live");
       loadStatus(); // whatever changed while disconnected; from here on the hub pushes it
+      loadPrs();
     };
     ws.onmessage = (m: { data: unknown }) => {
       if (ws === socket) lastFrame = Date.now();
       if (m.data === "pong") return;
       try {
-        const d = JSON.parse(String(m.data)) as HubEvent & { $status?: Status };
+        const d = JSON.parse(String(m.data)) as HubEvent & { $status?: Status; $prs?: PrSnapshot };
         if (d.$status) status.set(d.$status);
+        else if (d.$prs) applyPrs(d.$prs);
         else events.update((evs) => merge(evs, [d]));
       } catch {
         /* not JSON */
@@ -477,6 +736,7 @@ function createHub(cfg: Config) {
 
   loadFeed().then(stream);
   loadStatus();
+  loadPrs();
   const pinger = setInterval(heartbeat, PING_EVERY);
   // back from the background (or a sleeping laptop): fetch what was missed and check the socket right away
   effect(() => {
@@ -497,9 +757,10 @@ function createHub(cfg: Config) {
     clearInterval(timer);
     clearInterval(pinger);
     clearTimeout(retry);
+    if (prsRefreshTimer) clearTimeout(prsRefreshTimer);
     socket?.close();
   };
-  return { events, status, conn, blockedIp, loaded, send, settings, api, logout, dispose, cfg };
+  return { events, status, prs, pendingPrOps, prOpSettled, loadPrs, refreshPrs, loadPrDetail, setPrRepos, markPrOpPending, clearPrOpPending, patchPrOptimistic, conn, blockedIp, loaded, send, settings, api, logout, dispose, cfg };
 }
 type Hub = ReturnType<typeof createHub>;
 
@@ -558,39 +819,31 @@ function AppearanceSegments(props: { glass?: boolean; testID: string }) {
  * around it.
  */
 /** One fade length everywhere, kept short so a screen has few blurred bands. */
-const EDGE_FADE = 12;
-const fadeTop = () => `linear-gradient(transparent, black ${EDGE_FADE}px)`;
-const fadeBottom = () => `linear-gradient(to top, transparent, black ${EDGE_FADE}px)`;
+/** Native fading edge length for scrollable lists and panes (keeps scrollbars unmasked). */
+const LIST_FADE = 14;
 /** Shared edge for controls and grouped settings surfaces. */
 const surfaceEdge = () => colors.line;
-/** The desktops whose window has a system material behind it (`nsh.json` `window.backdrop`): macOS's sidebar material,
- * Windows 11's Acrylic. */
+/** The desktops whose surfaces are drawn for a window with a material behind it. Only Windows 11 keeps one (Acrylic);
+ * macOS drops it when the app starts. */
 const windowMaterial = hasWindow && (platform.os === "macos" || platform.os === "windows");
 /**
- * The chat as a floating pane on the window's glass (macOS, wide): inset from the window's top, right and bottom
- * edges (and its left with the sidebar folded) as far as the sidebar's header is from the top, with corners nested in the window's. Its fill is
- * none: the card is a pane of clear Liquid Glass, so the window's material (the desktop blurred through it) shows
- * through as it does under the sidebar; a faint hairline rim marks its edge.
+ * The chat as a floating pane on the window's base (macOS, wide): inset from the window's top, right and bottom
+ * edges (and its left with the sidebar folded) as far as the sidebar's header is from the top, with corners nested in the window's. The
+ * card has a plain fill (`macPaneFill`), and a faint hairline rim marks its edge.
  */
 const paneGlass = (): ViewStyle => {
-  const glass = platform.os === "macos";
-  // Without glass the card needs a firmer rim to read as raised over the window's base; its shadow stays a faint
-  // contact line, as a wide dark drop shadow reads as a heavy smudge around the card.
-  const rim = alpha(colors.text, glass ? (isDark() ? 0.07 : 0.04) : (isDark() ? 0.12 : 0.08));
+  const mac = platform.os === "macos";
+  // Nex-grade directional specular edge on macOS, with no glass under it: a pane-sized one is blurred again on every
+  // frame of a scroll. Clean thin wash on Windows Acrylic.
+  const rim = alpha(colors.text, mac ? (isDark() ? 0.08 : 0.05) : (isDark() ? 0.12 : 0.08));
   return {
     marginTop: sidebarInset, marginRight: sidebarInset, marginBottom: sidebarInset,
     borderRadius: 12, borderTopLeftRadius: 12, borderBottomLeftRadius: 12, borderTopRightRadius: 12, borderBottomRightRadius: 12,
-    borderWidth: 1, borderLeftWidth: 1, borderColor: rim, borderLeftColor: rim,
-    // Windows draws no glass: the card lies on the window's tint (over its Acrylic), so it adds only a thin layer of the
-    // app's background, enough to set it apart while the pane reads as see-through as the sidebar.
-    // Linux has no material: the card is the app's background on the window's sidebar color.
-    ...(glass ? { backgroundColor: "transparent", glassEffect: "clear" }
-      : windowMaterial ? { backgroundColor: alpha(colors.background, isDark() ? 0.25 : 0.3) }
-      : { backgroundColor: colors.background }),
-    // No shadow under a see-through card: it would show through the card as a smudge.
-    boxShadow: glass || windowMaterial ? undefined : isDark()
-      ? "0 1px 3px rgba(0, 0, 0, 0.2)"
-      : "0 1px 3px rgba(0, 0, 0, 0.05)",
+    borderCurve: "continuous",
+    borderWidth: mac ? 0 : 1, borderLeftWidth: mac ? 0 : 1, borderColor: rim, borderLeftColor: rim,
+    ...(mac ? { backgroundColor: macPaneFill(), boxShadow: paneGlassEdge() }
+      : windowMaterial ? { backgroundColor: alpha(colors.background, isDark() ? 0.28 : 0.32) }
+      : { backgroundColor: colors.background, boxShadow: paneGlassEdge() }),
   };
 };
 /** The report reader's width when it first opens. */
@@ -611,6 +864,8 @@ function Mark(props: { size?: number }) {
 
 /** Opens a task's page from a T-0000 in any text (set by the channel). */
 let taskLink: (id: string) => void = () => {};
+/** What the PRs under a message work with (set by the channel). */
+let prHost: PrRowsHost | null = null;
 
 /** A task's state from the hub's status (set by the channel), for the chips' dots. */
 let taskState: (id: string) => string | undefined = () => undefined;
@@ -714,7 +969,7 @@ const LABEL = /(?:^|[\n。；;，,])[\s*+\-\d.)]*([A-Za-z][\w.-]*)\**\s*[:：](?
 /**
  * A "#746" is a GitHub PR or issue: "nsh #747" / "NSH#747" links to that repository when the channel has linked it
  * before; a bare "#747" to the one repository the message, or what it is about (`context`: a card's options, the
- * thread it belongs to), names. Code spans and existing Markdown links are left alone.
+ * thread it belongs to), names. Fenced code blocks, code spans and existing Markdown links are left alone.
  */
 function linkRepoRefs(text: string, context = ""): string {
   const known = reposIn(`${text}\n${context}`, new Map(knownRepos()));
@@ -745,17 +1000,51 @@ function linkRepoRefs(text: string, context = ""): string {
   marks.sort((a, b) => a[0] - b[0]);
   const near = (at: number) => { let s: string | null = null; for (const [i, slug] of marks) { if (i >= at) break; s = slug; } return s; };
   const url = (slug: string, n: string) => `https://github.com/${slug}/issues/${n}`;
-  let base = 0;
-  return text.split(/(`[^`\n]*`|\[[^\]\n]*\]\([^)\n]*\))/).map((part, i) => { const off = base; base += part.length; return i % 2 ? part : part.replace(
-    REF,
-    (all, pre: string, name: string | undefined, sp: string, n: string, at: number) => {
-      const slug = name && slugOf(name);
-      if (slug) return `${pre}[${name}${sp}#${n}](${url(slug, n)})`;
-      const repo = near(off + at + pre.length) ?? only;
-      if (!repo || (name && repoWord(name, sp))) return all;
-      return `${pre}${name ? name + sp : ""}[#${n}](${url(repo, n)})`;
-    },
-  ); }).join("");
+  const linkPlain = (seg: string, segBase: number) => {
+    let b = segBase;
+    return seg.split(/(`[^`\n]*`|\[[^\]\n]*\]\([^)\n]*\))/).map((part, i) => {
+      const off = b;
+      b += part.length;
+      return i % 2 ? part : part.replace(
+        REF,
+        (all, pre: string, name: string | undefined, sp: string, n: string, at: number) => {
+          const slug = name && slugOf(name);
+          if (slug) return `${pre}[${name}${sp}#${n}](${url(slug, n)})`;
+          const repo = near(off + at + pre.length) ?? only;
+          if (!repo || (name && repoWord(name, sp))) return all;
+          return `${pre}${name ? name + sp : ""}[#${n}](${url(repo, n)})`;
+        },
+      );
+    }).join("");
+  };
+  let fence: { ch: string; len: number } | null = null;
+  let out = "", pos = 0;
+  for (let at = 0; at < text.length; ) {
+    const nl = text.indexOf("\n", at);
+    const end = nl < 0 ? text.length : nl + 1;
+    const line = text.slice(at, nl < 0 ? text.length : nl);
+    const m = /^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)\r?$/.exec(line);
+    if (!fence) {
+      if (m && (m[1][0] !== "`" || !m[2].includes("`"))) {
+        if (at > pos) out += linkPlain(text.slice(pos, at), pos);
+        fence = { ch: m[1][0], len: m[1].length };
+        pos = at;
+      }
+    } else if (m && m[1][0] === fence.ch && m[1].length >= fence.len && /^[ \t]*$/.test(m[2])) {
+      out += text.slice(pos, end);
+      fence = null;
+      pos = end;
+    }
+    at = end;
+  }
+  return pos < text.length ? out + (fence ? text.slice(pos) : linkPlain(text.slice(pos), pos)) : out;
+}
+
+/** The GitHub links of a message as it shows them, a bare "#747" included, as PR ids ("owner/repo#747"), each once. */
+function linkedRefs(text: string, context: () => string): string[] {
+  if (!/#\d|github\.com\//.test(text)) return [];
+  const linked = linkRepoRefs(text, /#\d/.test(text) ? context() : "");
+  return [...new Set([...linked.matchAll(/https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(?:pull|issues)\/(\d+)/g)].map((m) => `${m[1]}#${m[2]}`.toLowerCase()))];
 }
 
 /** Texts inside a pressable chip: a pointer, not the I-beam selectable texts force (per view on Linux). */
@@ -807,12 +1096,13 @@ function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?:
         document={doc()}
         selectable
         classes={props.classes}
+        renderImage={(image, context) => <MarkdownImage image={image} linked={!!context.link} doc={doc} />}
         onLinkPress={({ url }) => {
           const task = taskTagId(url);
           if (task) taskLink(task);
           else if (/^(https?|mailto):/i.test(url)) void openUrl(url).catch(() => {});
         }}
-        renderCustom={(node) => <Custom node={node} small={small} />}
+        renderCustom={(node) => node.name === VIDEO ? <MarkdownVideo src={node.attributes?.src ?? ""} inline={!!node.attributes?.inline} doc={doc} /> : <Custom node={node} small={small} />}
         styles={{
           root: { gap: 8 * k(), fontSize: fontSize(), lineHeight: lineHeight(), color: small ? colors.muted : colors.text },
           code: { fontFamily: MONO, fontSize: (small ? 13 : 14.5) * k(), color: colors.text, backgroundColor: alpha(colors.text, 0.07) },
@@ -824,81 +1114,9 @@ function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?:
   );
 }
 
-/** Says that copying or saving an image failed: the menu it was asked from has closed, so nothing else would show it. */
-const imageFailed = (title: string) => void showAlert({ title, actions: [{ id: "ok", label: L("OK", "好"), role: "cancel" }] });
-
-/** Puts an image (by URL) on the system clipboard as an image, not as its link. */
-async function copyImage(src: string): Promise<void> {
-  try {
-    const r = await fetch(src);
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const bytes = new Uint8Array(await r.arrayBuffer());
-    let bin = "";
-    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-    const type = r.headers.get("content-type")?.split(";")[0] || "image/png";
-    await Clipboard.writeImage(`data:${type};base64,${btoa(bin)}`);
-  } catch {
-    imageFailed(L("Couldn’t copy the image", "图片复制失败"));
-  }
-}
-
-/**
- * Saves an image (by URL) where the user picks in the system's save dialog. When the dialog or the write fails, it opens
- * the image's link instead, which the browser or the default app downloads.
- */
-async function saveImage(src: string, name: string): Promise<void> {
-  try {
-    let fileName = name;
-    // a message just sent still shows its `blob:` previews, whose URLs carry no file name
-    if (!/\.\w+$/.test(name)) {
-      const type = (await fetch(src)).headers.get("content-type")?.match(/^image\/(\w+)/)?.[1] ?? "png";
-      fileName = `image.${type === "jpeg" ? "jpg" : type}`;
-    }
-    const path = await FileDialog.saveFile({ fileName });
-    if (!path) return;
-    const r = await fetch(src);
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    await fs.writeFile(path, new Uint8Array(await r.arrayBuffer()));
-  } catch {
-    const opened = await openUrl(src).then((o) => o.opened, () => false);
-    if (!opened) imageFailed(L("Couldn’t save the image", "图片保存失败"));
-  }
-}
-
-/**
- * The menu of an image (`children`) about its pixels, wherever the app shows one: a message's thumbnail, the full-size
- * viewer, a thumbnail in the composer. A right click, or a long press on touch: copy the image itself (Android's
- * clipboard holds text only), save it (desktops, which have a save dialog), else open it in the browser, which can
- * save it (`https:` only, the one web scheme nsh.json lets the app open; an image not sent yet is a `blob:`). `onZoom`
- * adds the row that opens the viewer. With no row to show there is no menu.
- */
-function ImageMenu(props: { src: string; name: string; onZoom?: () => void; children: JSX.Element }) {
-  const copies = platform.os !== "android";
-  const opens = () => !desktopChrome && /^https:/i.test(props.src);
-  return (
-    <ContextMenu disabled={!copies && !opens() && !props.onZoom} margin={8} popupStyle={menuBox()} popupStartingStyle={menuEnter()} trigger={props.children}>
-      <MenuPanel>
-        <If when={copies}>
-          <MenuRow testID="copy-image" icon="copy" label={L("Copy", "复制")} onSelect={() => void copyImage(props.src)} />
-        </If>
-        <If when={desktopChrome}>
-          <MenuRow testID="save-image" icon="download" label={L("Save as…", "另存为…")} onSelect={() => void saveImage(props.src, props.name)} />
-        </If>
-        <If when={opens()}>
-          <MenuRow testID="open-image" icon="globe" label={L("Open in browser", "在浏览器中打开")} onSelect={() => void openUrl(props.src).catch(() => {})} />
-        </If>
-        <If when={props.onZoom}>
-          <MenuRow testID="zoom-image" icon="zoom-in" label={L("Zoom", "查看大图")} onSelect={() => props.onZoom?.()} />
-        </If>
-      </MenuPanel>
-    </ContextMenu>
-  );
-}
-
 function Media(props: { hub: Hub; path: string; /** Every attachment of its message, to page through when zoomed. */ siblings?: string[] }) {
   const src = mediaUrl(props.hub.cfg.url, props.hub.cfg.token, props.path);
   const ratio = signal(16 / 10);
-  const zoomed = signal(false);
   const frame: ViewStyle = { borderRadius: radius.inset, backgroundColor: colors.inset };
   const compact = (props.siblings ?? []).filter((path) => isImage(path) || isVideo(path)).length > 1;
   const tile = { width: 144, height: 108 };
@@ -911,24 +1129,16 @@ function Media(props: { hub: Hub; path: string; /** Every attachment of its mess
   const size = () => compact ? tile : (ratio() >= 1 ? { width: THUMB, height: THUMB / ratio() } : { width: THUMB * ratio(), height: THUMB });
   // the message's images and videos, which the zoomed view pages through in a loop
   const media = () => (props.siblings ?? [props.path]).filter((p) => isImage(p) || isVideo(p));
-  const viewer = (
-    <Dialog
-      open={zoomed()}
-      animation="fade"
-      onOpenChange={({ open }) => !open && zoomed.set(false)}
-      {...viewerDialog()}
-    >
-      {/* laid out afresh at each opening: a pager kept from an earlier, smaller window sat off-center */}
-      <If when={zoomed()}>
-        <ImagePager urls={media().map((p) => mediaUrl(props.hub.cfg.url, props.hub.cfg.token, p))} start={() => Math.max(0, media().indexOf(props.path))} shown={zoomed} onClose={() => zoomed.set(false)} />
-      </If>
-    </Dialog>
-  );
+  let thumb: ViewRef | undefined;
+  const zoom = () => {
+    const paths = media();
+    void openMedia(paths.map((p) => ({ src: mediaUrl(props.hub.cfg.url, props.hub.cfg.token, p), video: isVideo(p) })), paths.indexOf(props.path), thumb);
+  };
   if (isVideo(props.path)) {
     // the first frame as a still with a play badge: a video plays in the zoomed viewer, never at thumbnail size
     return (
-      <>
-        <View testID="video-thumb" role="button" accessibilityLabel={L("Play video", "播放视频")} onPress={() => zoomed.set(true)} style={{ cursor: "pointer" }}>
+      <MediaMenu src={src} name={attachmentName(props.path)} video onZoom={zoom}>
+        <View ref={(r: ViewRef) => { thumb = r; }} testID="video-thumb" role="button" accessibilityLabel={L("Play video", "播放视频")} onPress={zoom} style={{ cursor: "pointer" }}>
           <Video
             src={src}
             paused
@@ -942,8 +1152,7 @@ function Media(props: { hub: Hub; path: string; /** Every attachment of its mess
             </View>
           </View>
         </View>
-        {viewer}
-      </>
+      </MediaMenu>
     );
   }
   const gone = signal(false); // past the media retention (or otherwise unavailable)
@@ -956,8 +1165,8 @@ function Media(props: { hub: Hub; path: string; /** Every attachment of its mess
         </View>
       }
     >
-      <ImageMenu src={src} name={attachmentName(props.path)} onZoom={() => zoomed.set(true)}>
-        <View accessibilityLabel={L("View full size", "查看大图")} onPress={() => zoomed.set(true)} style={{ cursor: "pointer" }}>
+      <MediaMenu src={src} name={attachmentName(props.path)} onZoom={zoom}>
+        <View ref={(r: ViewRef) => { thumb = r; }} accessibilityLabel={L("View full size", "查看大图")} onPress={zoom} style={{ cursor: "pointer" }}>
           <Image
             src={src}
             onLoad={({ size }) => size.width && size.height && ratio.set(size.width / size.height)}
@@ -965,8 +1174,7 @@ function Media(props: { hub: Hub; path: string; /** Every attachment of its mess
             style={{ ...frame, ...size(), objectFit: "cover" }}
           />
         </View>
-      </ImageMenu>
-      {viewer}
+      </MediaMenu>
     </If>
   );
 }
@@ -1108,187 +1316,6 @@ function MediaStrip(props: { hub: Hub; paths: string[]; gap: number }) {
       <If when={over()}>
         <CarouselPrevious testID="media-row-prev" accessibilityLabel={L("Previous", "上一个")} style={side(true)}><Icon name="back" size={14} tint="#ffffff" /></CarouselPrevious>
         <CarouselNext testID="media-row-next" accessibilityLabel={L("Next", "下一个")} style={side(false)}><Icon name="chevron" size={14} tint="#ffffff" /></CarouselNext>
-      </If>
-    </Carousel>
-  );
-}
-
-/** The dialogs and system alerts on screen, newest last. Escape is the top one's: the page's own binding (a pending reply, the sidebar) stands back. */
-type Layer = {
-  /** Closes it where NSH does not (`appCloses`); a system alert has none. */
-  close?: () => void;
-  appCloses: boolean;
-};
-const layers = signal<Layer[]>([]);
-/** Puts a layer on top; the result takes it away. */
-function addLayer(layer: Layer) {
-  layers.set([...untracked(layers), layer]);
-  return () => layers.set(untracked(layers).filter((l) => l !== layer));
-}
-/**
- * Tells Escape about a `Dialog` or `Sheet`. NSH closes the newest one itself, but not on a hardware keyboard on Android, nor
- * (before NSH 0.11, longbridge/nsh#6374) on Windows while one of its fields has the focus (`fields`): there the app does.
- */
-function dialogLayer(open: () => boolean, close: () => void, fields = false) {
-  effect(() => {
-    if (!open()) return;
-    cleanup(addLayer({ close: () => untracked(close), appCloses: touch || (fields && platform.os === "windows") }));
-  });
-}
-/** `AlertDialog.show`, on top of the layers while it shows. */
-const showAlert: typeof AlertDialog.show = async (options) => {
-  const done = addLayer({ appCloses: false });
-  try {
-    return await AlertDialog.show(options);
-  } finally {
-    done();
-  }
-};
-
-/**
- * The full-size viewer's Dialog. Phones show it like the system photo viewer: full screen on black, no inset, border or
- * shadow. Desktops keep it inset over the scrim.
- */
-function viewerDialog() {
-  const phone = platform.os === "ios" || platform.os === "android";
-  return phone
-    ? { backdropStyle: { backgroundColor: "#000000" } as ViewStyle, style: { flex: 1, padding: 0, borderWidth: 0, borderRadius: 0, boxShadow: "none", backgroundColor: "#000000" } as ViewStyle }
-    : { backdropClass: "bg-scrim", style: { flex: 1, padding: 24, pointerEvents: "box-none" } as ViewStyle };
-}
-
-/** The full-size viewer's zoom: up to 4x, the desktop buttons step by 1.5x. */
-const ZOOM_MAX = 4;
-const ZOOM_STEP = 1.5;
-const zoomButton = (off: boolean): ViewStyle => ({
-  width: 32, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center",
-  backgroundColor: alpha("#000000", 0.45), opacity: off ? 0.4 : 1, cursor: off ? "default" : "pointer",
-});
-
-/**
- * Images and videos full size, paged in a loop (NSH's `Carousel`; not on Android, see `loops`): swipe, the arrow keys or the side
- * buttons (desktop only) move on, past the last back to the first; a press on an image or the close button closes it. An image zooms (a zoomable `Scroll`):
- * a pinch on touch screens and trackpads, Control + wheel on macOS and the zoom buttons on desktops; zoomed in, a swipe pans
- * it, a press zooms back out, and leaving the page resets it (the pager is made afresh at each opening). A video plays with the system's
- * controls, mounted only while it is the page on screen and the viewer is open. A message's attachments and the composer's own
- * thumbnails both open it, so it takes ready URLs rather than hub paths.
- */
-function ImagePager(props: { urls: string[]; /** The file names to save the images under, by page (by default the ones in the URLs). */ names?: string[]; start: () => number; /** The viewer is open: a video's player exists only then. */ shown?: () => boolean; onClose: () => void }) {
-  dialogLayer(() => true, () => props.onClose()); // mounted only while its Dialog is open
-  const index = signal(props.start());
-  // the viewer stays mounted between openings: follow the image the caller last pressed
-  effect(() => index.set(props.start()));
-  const many = props.urls.length > 1;
-  const touch = platform.os === "ios" || platform.os === "android";
-  // NSH's looping Carousel opens blank on Android: the slides are placed for a scroll offset of 0 while the
-  // content rests on the first slide's middle-period offset, until a swipe moves it. Page without the loop there.
-  const loops = many && platform.os !== "android";
-  // per page: the zoom scroll view, its scale, and the page's size (the zoomed content's unzoomed size)
-  const zooms: (ScrollRef | undefined)[] = [];
-  const scales = props.urls.map(() => signal(1));
-  const page = signal({ width: 0, height: 0 });
-  const zoomed = () => (scales[index()]?.() ?? 1) > 1.01;
-  const atMax = () => (scales[index()]?.() ?? 1) >= ZOOM_MAX - 0.01;
-  // a page left behind starts unzoomed when it comes back
-  let shownAt = index();
-  effect(() => {
-    const at = index();
-    if (at !== shownAt && untracked(() => scales[shownAt]?.() ?? 1) !== 1) {
-      zooms[shownAt]?.zoomTo({ scale: 1, animated: false });
-      scales[shownAt]?.set(1);
-    }
-    shownAt = at;
-  });
-  const zoomBy = (step: number) => {
-    const at = index();
-    zooms[at]?.zoomTo({ scale: Math.min(ZOOM_MAX, Math.max(1, (scales[at]?.() ?? 1) * step)) });
-  };
-  const side = (left: boolean): ViewStyle => ({
-    position: "absolute", top: "50%", marginTop: -20, [left ? "left" : "right"]: 8, width: 40, height: 40, borderRadius: 20,
-    alignItems: "center", justifyContent: "center", backgroundColor: alpha("#000000", 0.45), cursor: "pointer",
-  });
-  return (
-    <Carousel testID="image-viewer" index={index()} looping={loops} onChange={({ index: i }) => index.set(i)} accessibilityLabel={L("Images", "图片")} style={{ flex: 1 }}>
-      <CarouselContent style={{ flex: 1 }}>
-        <Each of={props.urls}>
-          {(p, i) => (
-            <CarouselItem
-              accessibilityLabel={`${i() + 1} / ${props.urls.length}`}
-              onLayout={({ bounds }) => { if (i() === 0) page.set({ width: bounds.size.width, height: bounds.size.height }); }}
-              style={{ width: "100%", height: "100%" }}
-            >
-              <If
-                when={!isVideo(p())}
-                else={
-                  // a player only for the page on screen while the viewer is open: one plays, none waits hidden
-                  <If when={(props.shown?.() ?? true) && index() === i()}>
-                    <Video
-                      testID="video-player"
-                      src={p()}
-                      controls
-                      style={{ width: "100%", height: "100%", objectFit: "contain", backgroundColor: "#000000" }}
-                    />
-                  </If>
-                }
-              >
-                <Scroll
-                  ref={(r: ScrollRef) => { zooms[i()] = r; }}
-                  testID={`image-zoom-${i()}`}
-                  minimumZoomScale={1}
-                  maximumZoomScale={ZOOM_MAX}
-                  centerContent
-                  scrollEventThrottle={50}
-                  onScroll={(e) => scales[i()]?.set(e.zoomScale)}
-                  scrollbar={false}
-                  style={{ flex: 1 }}
-                >
-                  <ImageMenu src={p()} name={props.names?.[i()] ?? attachmentName(p())}>
-                    <View
-                      accessibilityLabel={L("Close image", "关闭大图")}
-                      // zoomed in, a press zooms back out; at full view it closes
-                      onPress={() => ((scales[i()]?.() ?? 1) > 1.01 ? zooms[i()]?.zoomTo({ scale: 1 }) : props.onClose())}
-                      style={{ width: page().width || "100%", height: page().height || "100%", alignItems: "center", justifyContent: "center", cursor: "zoom-out" }}
-                    >
-                      <Image src={p()} style={{ width: "100%", height: "100%", objectFit: "contain" }} />
-                    </View>
-                  </ImageMenu>
-                </Scroll>
-              </If>
-            </CarouselItem>
-          )}
-        </Each>
-      </CarouselContent>
-      <If when={props.urls.some(isVideo)}>
-        {/* a press on a video reaches its controls, so it closes from here */}
-        <View
-          testID="media-close"
-          role="button"
-          accessibilityLabel={L("Close", "关闭")}
-          onPress={props.onClose}
-          style={{ position: "absolute", top: 8, right: 8, width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", backgroundColor: alpha("#000000", 0.45), backdropFilter: "blur(12px)", cursor: "pointer" }}
-        >
-          <Icon name="close" size={16} tint="#ffffff" />
-        </View>
-      </If>
-      {/* phones page by swipe: the side arrows only cover the image there */}
-      <If when={many && !touch}>
-        <CarouselPrevious testID="image-prev" accessibilityLabel={L("Previous image", "上一张")} style={side(true)}><Icon name="back" size={18} tint="#ffffff" /></CarouselPrevious>
-        <CarouselNext testID="image-next" accessibilityLabel={L("Next image", "下一张")} style={side(false)}><Icon name="chevron" size={18} tint="#ffffff" /></CarouselNext>
-      </If>
-      {/* desktops: a mouse has no pinch (only macOS zooms on Control + wheel), so zoom buttons; phones pinch */}
-      <If when={!touch && !isVideo(props.urls[index()] ?? "")}>
-        <View style={{ position: "absolute", bottom: 8, right: 8, flexDirection: "row", gap: 6 }}>
-          <View testID="image-zoom-out" role="button" accessibilityLabel={L("Zoom out", "缩小")} disabled={!zoomed()} onPress={() => zoomBy(1 / ZOOM_STEP)} style={zoomButton(!zoomed())}>
-            <Text style={{ fontSize: 18, lineHeight: 20, color: "#ffffff" }}>−</Text>
-          </View>
-          <View testID="image-zoom-in" role="button" accessibilityLabel={L("Zoom in", "放大")} disabled={atMax()} onPress={() => zoomBy(ZOOM_STEP)} style={zoomButton(atMax())}>
-            <Text style={{ fontSize: 18, lineHeight: 20, color: "#ffffff" }}>+</Text>
-          </View>
-        </View>
-      </If>
-      <If when={many}>
-        <View style={{ position: "absolute", bottom: 8, alignSelf: "center", paddingHorizontal: 10, height: 24, borderRadius: 12, justifyContent: "center", backgroundColor: alpha("#000000", 0.45), backdropFilter: "blur(12px)" }}>
-          <Text style={{ fontSize: 12, color: "#ffffff", fontVariant: ["tabular-nums"] }}>{`${index() + 1} / ${props.urls.length}`}</Text>
-        </View>
       </If>
     </Carousel>
   );
@@ -1510,7 +1537,7 @@ function DocPane(props: { doc: DocRef; wide: boolean; mode?: "dialog" | "page"; 
       <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
       <If when={listed()}>
         {/* every recent report stays listed beside the text, so switching is one click */}
-        <Scroll testID="doc-list" style={{ width: 220, flexShrink: 0, borderRightWidth: 0.5, borderColor: surfaceEdge() }}>
+        <Scroll testID="doc-list" fadingEdgeLength={LIST_FADE} style={{ width: 220, flexShrink: 0, borderRightWidth: 0.5, borderColor: surfaceEdge() }}>
           <View style={{ padding: 6, gap: 1 }}>
             {others().map((r) => { const d = () => r; const on = () => d().src === props.doc.src; return (
               <View role="button" testID="doc-list-item" accessibilityLabel={titleOf(d().src) ?? d().name} onPress={() => { if (!on()) props.onPick?.(d()); }}
@@ -1563,7 +1590,7 @@ function ReportsPage(props: { docs: (DocRef & { ts: string })[]; wide: boolean; 
         </View>
       }>
         <If when={props.wide} else={
-          <Scroll testID="reports-list" style={{ flex: 1 }}>
+          <Scroll testID="reports-list" fadingEdgeLength={LIST_FADE} style={{ flex: 1 }}>
             <View style={{ padding: 8, gap: 1 }}>
               {props.docs.map((r) => { const d = () => r; return (
                 <View role="button" testID="reports-item" accessibilityLabel={titleOf(d().src) ?? d().name} onPress={() => props.onOpen(d())}
@@ -1620,12 +1647,7 @@ function SentCheck() {
  * A notice floating over the timeline (回到底部, 已发送, the connection notices): Liquid Glass where it is drawn, a light
  * fill over it; Linux and Android before 12 draw no backdrop, so it stays opaque there or the messages show through.
  */
-const noticeGlass = (cornerRadius: number): ViewStyle => ({
-  ...glass(colors.surface, cornerRadius),
-  backgroundColor: platform.os === "linux" || (platform.os === "android" && Number(platform.version) < 31) ? colors.surface : alpha(colors.surface, 0.25),
-  borderWidth: platform.os === "ios" || platform.os === "macos" ? 0 : 1,
-  boxShadow: "0 4px 16px rgba(0,0,0,0.08)",
-});
+const noticeGlass = (cornerRadius: number): ViewStyle => clearGlassPill({ radius: cornerRadius, interactive: false, tone: "neutral" });
 
 type SendState = "sent" | "failed";
 /** How long the floating status stays once the message is sent (or failed), fade-out included. */
@@ -1698,6 +1720,9 @@ const isWide = () => {
   const { width, height } = windowSize();
   return width >= WIDE || (touch && width >= ROOMY && height >= ROOMY);
 };
+
+/** The room the PR page needs for its list (336) beside a detail that still reads; under it, one at a time (an iPad upright). */
+const PRS_BOTH = 336 + 320;
 
 function persona(from: string): { tint: string; mark: string } {
   const id = from.split("@")[0].toLowerCase();
@@ -1835,7 +1860,7 @@ function ProposalList(props: { event: HubEvent; selection: Map<string, Signal<Se
           <Button testID={`opt-${e.ref}-all`} label={L("Approve all", "全部批准")} variant="secondary" onPress={() => answer(menu ? "全部" : "all")} />
           <Button testID={`opt-${e.ref}-none`} label={L("None", "都不要")} variant="ghost" onPress={() => answer(menu ? "都不要" : "none")} />
           <View style={{ flex: 1 }} />
-          <Button testID={`other-${e.ref}`} label={L("Other instructions…", "其他指示…")} variant="outline" onPress={() => props.onReply(e.ref!)} />
+          <Button testID={`other-${e.ref}`} label={L("Other instructions…", "其他指示…")} variant="ghost" onPress={() => props.onReply(e.ref!)} />
         </View>
       </If>
     </>
@@ -2059,6 +2084,8 @@ function Message(props: {
     const task = [...(s?.active ?? []), ...(s?.recent ?? [])].find((t) => t.id === e.ref);
     return [...(e.options ?? []), task?.title ?? "", ...props.hub.events().filter((x) => x.ref === e.ref && x.id !== e.id).map((x) => x.text)].join("\n");
   };
+  // a card asks its own question: its options stay the only thing to press there
+  const prIds = computed(() => (ask || isHub(e.from) ? [] : linkedRefs(e.text, about)));
   const body = (
     <View selectable style={{ gap: 10 }}>
       <Rich text={ask ? e.text.replace(/\n*^(?:建议：|Recommended: ).*$/m, "").trimEnd() : e.text} muted={e.kind === "system" && isHub(e.from)} context={about()} />
@@ -2102,10 +2129,12 @@ function Message(props: {
         </View>
         {ask ? (
           <View
+            testID={`ask-card-${e.ref}`}
             style={{
               marginTop: 6,
               borderRadius: radius.card,
-              backgroundColor: seeThrough(colors.surface),
+              // the pane is near the card's own color (macOS, Windows), so there the card is a wash over it
+              backgroundColor: windowMaterial ? cardFill() : colors.surface,
               opacity: 1,
               overflow: "hidden",
               transitionProperty: "opacity",
@@ -2154,10 +2183,10 @@ function Message(props: {
                 {(w) => <View testID={`withdrawn-reason-${e.ref}`} selectable><Rich text={w().withdrawn!} quiet /></View>}
               </If>
               <If when={!done()}>
-                <Button testID={`other-${e.ref}`} label={L("Other instructions…", "其他指示…")} variant="outline" onPress={() => props.onReply(e.ref!)} />
+                <Button testID={`other-${e.ref}`} label={L("Other instructions…", "其他指示…")} variant="ghost" onPress={() => props.onReply(e.ref!)} />
               </If>
               <If when={e.ref!.startsWith("D-") && !done()}>
-                <Button testID={`ignore-${e.ref}`} label={L("Ignore", "忽略")} variant="outline" onPress={() => props.onAnswer(e.ref!, IGNORE)} />
+                <Button testID={`ignore-${e.ref}`} label={L("Ignore", "忽略")} variant="ghost" onPress={() => props.onAnswer(e.ref!, IGNORE)} />
               </If>
             </View>
             </>
@@ -2166,6 +2195,9 @@ function Message(props: {
         ) : (
           body
         )}
+        <If when={prHost && prIds().length ? prHost : null}>
+          {(host) => <PrRows host={host()} ids={prIds()} />}
+        </If>
         <If when={props.taskRef && replyable ? taskOf(props.hub, e.ref!) : null}>
           {(t) => <TaskRefLine id={e.ref!} title={t().title} state={t().state} />}
         </If>
@@ -2472,7 +2504,7 @@ function TaskHistory(props: { hub: Hub; wide: boolean; onTask: (id: string) => v
   }
   void load(true);
   return (
-    <Scroll testID="task-history" style={{ flex: 1 }}>
+    <Scroll testID="task-history" fadingEdgeLength={LIST_FADE} style={{ flex: 1 }}>
       <View style={{ width: "100%", maxWidth: size.column, alignSelf: "center", gap: 12, paddingHorizontal: props.wide ? 32 : 16, paddingVertical: 20 }}>
         {/* searched on Return, not on every keystroke: each search reads every task on the server */}
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -2627,20 +2659,11 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
     if (r.ok) older.set(r.data as TaskInfo); else missing.set(true);
   });
   const cancellable = () => ["active", "inbox", "nohost", "waiting", "parked", "blocked", "proposed"].includes(t()?.state ?? "");
-  const cancelling = signal(false);
-  async function cancel() {
-    if (!(await confirmEndTask(props.id, false, t()?.state === "active"))) return;
-    cancelling.set(true);
-    try { await props.hub.api("POST", "/api/tasks/cancel", { id: props.id }); }
-    catch { cancelling.set(false); }
-  }
+  // it ended: talked to again, it can be ended again
+  effect(() => { if (t() && !cancellable()) untracked(() => taskEnded(props.id)); });
+  const cancel = () => endTask(props.hub, props.id, false, t()?.state === "active");
   // the owner already finished it himself (merged by hand, …): end it as done, not cancelled
-  async function finish() {
-    if (!(await confirmEndTask(props.id, true, t()?.state === "active"))) return;
-    cancelling.set(true);
-    try { await props.hub.api("POST", "/api/tasks/cancel", { id: props.id, done: true }); }
-    catch { cancelling.set(false); }
-  }
+  const finish = () => endTask(props.hub, props.id, true, t()?.state === "active");
   // the task is its own conversation: what the owner and the team said about it, and a box to keep talking
   const saying = signal<HubEvent[]>([]);
   const talk = computed(() => {
@@ -2676,7 +2699,16 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
   const lastRun = computed(() => { const r = older()?.runs ?? t()?.runs ?? []; const x = r[r.length - 1]; return x && t()?.state !== "active" && x.summary ? x : null; });
   const conversation = computed(() => taskConversation({ ...older(), ...t(), id: props.id, title: t()?.title ?? "", agent: t()?.agent ?? "", request: older()?.request ?? t()?.request, runs: older()?.runs ?? t()?.runs }, talk()));
   const timeline = computed(() => rows(conversation()));
-  const settled = computed(() => answeredIds(heard()));
+  /** Cards answered here whose answer is on its way: they take no second press. */
+  const answering = signal<ReadonlySet<string>>(new Set());
+  const settled = computed(() => new Set([...answeredIds(heard()), ...answering()]));
+  function answer(ref: string, choice: string) {
+    if (untracked(settled).has(ref)) return;
+    answering.update((s) => new Set(s).add(ref));
+    props.hub.send(`${ref} ${choice}`, ref, [], true)
+      .catch((err) => note.set(String((err as Error)?.message ?? err)))
+      .finally(() => answering.update((s) => { const next = new Set(s); next.delete(ref); return next; }));
+  }
   const text = signal("");
   let taskComposer: InputRef | undefined;
   let taskCaret: { start: number; end: number } | null = null;
@@ -2708,6 +2740,7 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
     saying.update((l) => l.filter((x) => x.id !== id));
   }
   const composerHeight = signal(0);
+  const taskFocused = signal(false);
   const showActivity = signal(false);
   const stateLabel = () => (t()!.state === "nohost" ? L(`Waiting for ${needsLabel(t()!.needs)}`, `等 ${needsLabel(t()!.needs)}`) : STATE_OF()[t()!.state ?? ""]?.[0] ?? t()!.state ?? "");
   // Once the title has scrolled under the page's bar, the bar carries it; back at the top, the head shows it again.
@@ -2723,36 +2756,68 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
   });
   cleanup(() => props.onFold?.(null));
   // Done and Cancel sit in the page's bar, with its other buttons; the state reads in the head, under the title.
-  const acts = computed(() => (cancelling() ? "busy" : cancellable() ? "open" : null));
+  const acts = computed(() => (!cancellable() ? null : endingTasks().has(props.id) ? "busy" : "open"));
   effect(() => {
     const a = acts();
     untracked(() => props.onActions?.(a === null ? null : { busy: a === "busy", finish: () => void finish(), cancel: () => void cancel() }));
   });
   cleanup(() => props.onActions?.(null));
-  const stateTint = () => (t()!.state === "failed" ? colors.danger : t()!.state === "blocked" ? colors.warn : colors.muted);
-  // Like the main chat: one list aligned to its bottom, so a short conversation sits on the composer and the page
-  // opens on the latest message; the head and the activity log are its first and last rows.
+  const stateTint = () => (t()!.state === "failed" ? colors.danger : t()!.state === "blocked" ? colors.warn : t()!.state === "done" ? colors.up : t()!.state === "active" ? colors.info : colors.muted);
+  const stateBg = () => (t()!.state === "failed" ? tints.danger : t()!.state === "blocked" ? tints.warn : t()!.state === "done" ? tints.up : t()!.state === "active" ? tints.info : alpha(colors.text, 0.06));
+  // Top-aligned so the Task Header always sits cleanly at the top of the page (never sinking into empty space);
+  // long conversations (> 8 items) still open at the latest message so the owner sees recent progress immediately.
   const list = computed((): TaskRow[] => (t() ? [{ key: "head", head: true }, ...(timeline().length ? [{ key: "talk", section: true as const }] : []), ...timeline(), ...(t()!.steps?.length ? [{ key: "activity", activity: true as const }] : [])] : []));
   const rowCount = computed(() => list().length);
-  effect(() => { rowCount(); if (untracked(atEnd)) setTimeout(() => page?.scrollToEnd({ animated: false }), 40); });
+  effect(() => { const n = rowCount(); if (n > 8 && untracked(atEnd)) setTimeout(() => page?.scrollToEnd({ animated: false }), 40); });
   const taskRow = (row: TaskRow): JSX.Element => {
     if ("head" in row) return (
-      <View style={{ paddingBottom: 10 }}>
-        <PageHeader testID="task-head">
-          <Text testID="task-title" style={{ userSelect: "text", fontSize: 20, fontWeight: "600", color: colors.text }}>{t()!.title}</Text>
-          <View style={{ flexDirection: "row", alignItems: "baseline", gap: 4 }}>
-          <Text testID="task-state" style={{ flexShrink: 0, fontSize: 14, color: stateTint() }}>{stateLabel()}</Text>
-          <Text style={{ flexShrink: 1, minWidth: 0, fontSize: 14, color: colors.muted }}>
-            {"· " + [displayName(t()!.agent), t()!.host, t()!.activity?.model ?? t()!.model ?? t()!.cli,
-              t()!.started ? L(`Started ${clock(t()!.started!)}`, `${clock(t()!.started!)} 开始`) : "",
-              t()!.state === "active" ? L(`Running for ${since(t()!.started)}`, `已运行 ${since(t()!.started)}`) : t()!.finished ? L(`Took ${since(t()!.started, t()!.finished)}`, `用时 ${since(t()!.started, t()!.finished)}`) : "",
-              Number(t()!.attempt ?? 1) > 1 ? L(`Attempt ${t()!.attempt}`, `第 ${t()!.attempt} 次`) : ""].filter(Boolean).join(" · ")}
-          </Text>
+      <View style={{ paddingBottom: 14, borderBottomWidth: 0.5, borderBottomColor: colors.line, gap: 12 }}>
+        <View testID="task-head" style={{ gap: 10 }}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                height: 24,
+                paddingHorizontal: 10,
+                borderRadius: 999,
+                borderCurve: "circular",
+                backgroundColor: stateBg(),
+              }}
+            >
+              <Indicator status={TONE[t()!.state ?? ""] ?? "idle"} />
+              <Text testID="task-state" style={{ fontSize: 12, fontWeight: "600", color: stateTint() }}>{stateLabel()}</Text>
+            </View>
+            <Text style={{ fontFamily: MONO, fontSize: 12, color: colors.faint }}>{props.id}</Text>
+            <Text style={{ flexShrink: 1, minWidth: 0, fontSize: 12.5, color: colors.muted }}>
+              {[displayName(t()!.agent), t()!.host, t()!.activity?.model ?? t()!.model ?? t()!.cli,
+                t()!.started ? L(`Started ${clock(t()!.started!)}`, `${clock(t()!.started!)} 开始`) : "",
+                t()!.state === "active" ? L(`Running ${since(t()!.started)}`, `已运行 ${since(t()!.started)}`) : t()!.finished ? L(`Took ${since(t()!.started, t()!.finished)}`, `用时 ${since(t()!.started, t()!.finished)}`) : "",
+                Number(t()!.attempt ?? 1) > 1 ? L(`Attempt ${t()!.attempt}`, `第 ${t()!.attempt} 次`) : ""].filter(Boolean).join(" · ")}
+            </Text>
           </View>
-        </PageHeader>
+          <Text testID="task-title" style={{ userSelect: "text", fontSize: 21, lineHeight: 28, fontWeight: "700", letterSpacing: -0.35, color: colors.text }}>{t()!.title}</Text>
+        </View>
         <If when={t()!.state === "active" ? activityLine(t()!.activity) : null}>
           {(a) => (
-            <Text testID="task-activity" style={{ marginTop: 10, fontSize: 13.5, lineHeight: 19, color: a().quiet ? colors.warn : colors.muted }}>{a().text}</Text>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "flex-start",
+                gap: 8,
+                paddingHorizontal: 12,
+                paddingVertical: 10,
+                borderRadius: 10,
+                borderCurve: "continuous",
+                backgroundColor: a().quiet ? tints.warn : alpha(colors.text, isDark() ? 0.05 : 0.032),
+              }}
+            >
+              <View style={{ marginTop: 2 }}>
+                <Icon name="clock" size={14} tint={a().quiet ? colors.warn : colors.muted} />
+              </View>
+              <Text testID="task-activity" style={{ flex: 1, fontSize: 13, lineHeight: 19, color: a().quiet ? colors.warn : colors.muted }}>{a().text}</Text>
+            </View>
           )}
         </If>
         <If when={t()!.state === "active" && t()!.activity?.plan?.length ? t()!.activity!.plan! : null}>
@@ -2793,16 +2858,19 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
     const e = row.event;
     if (e.from === "owner") return <OwnerBubble hub={props.hub} event={e} />;
     return <Message hub={props.hub} event={e} answered={settled} events={heard} target={() => null}
-      onAnswer={(ref, choice) => void props.hub.send(`${ref} ${choice}`, ref, [], true).catch((err) => note.set(String((err as Error)?.message ?? err)))}
+      onAnswer={answer}
       onReply={() => hint.set(L("Write your instructions in the box below.", "在下面的输入框继续说。"))} />;
   };
   return (
+    // ends above the keyboard, as the channel does: else iOS moves the whole page up, its head out of reach
+    <View style={{ flex: 1, paddingBottom: keyboardFrame().height }}>
     <View style={{ flex: 1 }}>
     <List
       testID="task-page"
       each={list()}
       keyExtractor={(row) => row.key}
-      alignment="bottom"
+      alignment="top"
+      fadingEdgeLength={{ start: 16, end: 20 }}
       maintainVisibleContentPosition={{ autoscrollToBottomThreshold: AT_TASK_END }}
       estimatedItemSize={120}
       ref={(r) => { page = r; }}
@@ -2849,9 +2917,9 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
               {(a) => (
                 <View testID="task-attachment" style={{ width: 56, height: 56 }}>
                   <If when={a().type === "text/markdown"} else={
-                    <ImageMenu src={a().preview} name={a().name}>
+                    <MediaMenu src={a().preview} name={a().name}>
                       <Image src={a().preview} accessibilityLabel={a().name} style={{ width: 56, height: 56, borderRadius: radius.inset, backgroundColor: colors.inset, objectFit: "cover" }} />
-                    </ImageMenu>
+                    </MediaMenu>
                   }>
                     <PastedDoc name={a().name} size={56} />
                   </If>
@@ -2870,11 +2938,13 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
             </Each>
           </View>
         </If>
-        <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 8, paddingLeft: 16, paddingRight: 8, paddingVertical: 8, ...composerGlass() }}>
+        <View testID="task-composer-box" style={composerRow(taskFocused())}>
           <Input
             autoComplete="off"
             testID="task-composer"
             ref={(r) => (taskComposer = r)}
+            onFocus={() => taskFocused.set(true)}
+            onBlur={() => taskFocused.set(false)}
             onSelectionChange={({ start, end }) => (taskCaret = { start, end })}
             multiline
             value={text()}
@@ -2889,12 +2959,13 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
             onSubmit={() => void say()}
             placeholder={L(`Continue in ${props.id}…`, `在 ${props.id} 里继续说…`)}
             class="placeholder:text-faint"
-            style={{ flex: 1, minHeight: 36, maxHeight: 160, paddingVertical: 8, fontSize: 15, lineHeight: 21, color: colors.text, borderWidth: 0, backgroundColor: "transparent" }}
+            style={{ ...composerField(), maxHeight: 160 }}
           />
           <IconButton variant="primary" icon="arrow-up" label={L("Send", "发送")} shortcut="Enter" testID="task-send" disabled={!text().trim() && !files.list().length} onPress={() => void say()} />
         </View>
       </View>
     </If>
+    </View>
     </View>
   );
 }
@@ -3110,11 +3181,32 @@ async function confirmEndTask(id: string, done: boolean, running: boolean): Prom
   return r.action === "end";
 }
 
+/** Tasks being ended from here, until they are: Done and Cancel take no second press, on the page and in the sidebar. */
+const endingTasks = signal<ReadonlyMap<string, symbol>>(new Map());
+const taskEnded = (id: string, press = untracked(endingTasks).get(id)) => {
+  if (press && untracked(endingTasks).get(id) === press) endingTasks.update((m) => { const next = new Map(m); next.delete(id); return next; });
+};
+/** Ends a task the owner confirms: canceled, or done. */
+async function endTask(hub: Hub, id: string, done: boolean, running: boolean): Promise<void> {
+  if (untracked(endingTasks).has(id) || !(await confirmEndTask(id, done, running)) || untracked(endingTasks).has(id)) return;
+  const press = Symbol(id);
+  endingTasks.update((m) => new Map(m).set(id, press));
+  const r = await hub.api("POST", "/api/tasks/cancel", done ? { id, done: true } : { id });
+  // a host that never took it up must not lock the buttons
+  if (r.ok) return void setTimeout(() => taskEnded(id, press), 120_000);
+  taskEnded(id);
+  await showAlert({
+    title: done ? L(`Could not mark ${id} as done`, `没能把 ${id} 标记为完成`) : L(`Could not cancel ${id}`, `没能取消 ${id}`),
+    description: r.status ? L(`The server returned ${r.status}. Try again.`, `服务器返回 ${r.status}，请重试。`) : L("Couldn’t reach the server. Try again.", "连不上服务器，请重试。"),
+    actions: [{ id: "ok", label: L("OK", "好") }],
+  });
+}
+
 /** How far the wide layout's floating sidebar sits from the window's edges. */
 const sidebarInset = 8;
 /**
  * A desktop window (macOS, Windows, Linux): the sidebar and a floating chat card on the window's base, with the compact
- * header row, the same layout on all three. macOS draws the base as its sidebar material and the card as Liquid Glass;
+ * header row, the same layout on all three. macOS fills the base and the card with plain colors;
  * Windows and Linux draw both as solid fills.
  */
 const desktopChrome = hasWindow && (platform.os === "macos" || platform.os === "windows" || platform.os === "linux");
@@ -3133,6 +3225,8 @@ function Sidebar(props: {
   onMachine: (host: string) => void;
   onSettings: () => void;
   onRules: () => void;
+  prs: () => boolean;
+  onPrs: () => void;
   tasks: () => boolean;
   onTasks: () => void;
   reports: () => boolean;
@@ -3152,37 +3246,17 @@ function Sidebar(props: {
   onRestart: () => void;
 }) {
   /** Archived channels stay folded under one row; the open one stays in place so the selection doesn't vanish. */
-  const showArchived = signal(false);
-  const archivedChannels = () => props.channels.list().filter((c) => c.status === "archived" && c.slug !== props.channel());
   const s = () => props.hub.status();
-  // the hub closes a decision on its next tick: one the channel already shows answered leaves the list now
-  // 排队 starts open and 最近 collapsed; the heading toggles each (owner, T-0987; 排队 open by default, T-1097).
-  const queuedOpen = signal(true);
+  const prStats = computed(() => prCounts(props.hub.prs().items));
+  // 排队 starts collapsed to keep the sidebar focused on PRs and Decisions; the heading toggles each.
+  const queuedOpen = signal(false);
   const recentOpen = signal(false);
-  // Channels fold like Slack sections: folded, only the open channel and ones with unread stay (owner, T-9158).
-  // Folded by default; opened, the most recently active few show and the quiet rest sit under "More" (owner, T-10851).
-  // the fold is remembered: once opened (or folded again) it stays that way across launches
-  const channelsOpen = signal(false);
-  void Storage.getItem(KEYS.channelsOpen).then((v) => { if (v === "1") channelsOpen.set(true); });
-  effect(() => { const open = channelsOpen(); if (open) Storage.setItem(KEYS.channelsOpen, "1"); else Storage.removeItem(KEYS.channelsOpen); });
-  const showMoreChannels = signal(false);
-  const activeChannels = () => props.channels.list().filter((c) => c.status !== "archived" || c.slug === props.channel());
-  const visibleChannels = () => {
-    const all = activeChannels();
-    if (!channelsOpen()) return all.filter((c) => c.slug === props.channel() || props.channels.unread(c) > 0);
-    if (showMoreChannels() || all.length <= CHANNELS_SHOWN + 1) return all;
-    return all.filter((c, i) => i < CHANNELS_SHOWN || c.slug === props.channel() || props.channels.unread(c) > 0);
-  };
-  const hiddenChannels = () => (channelsOpen() ? activeChannels().length - visibleChannels().length : 0);
   const waits = computed(() => { const done = props.answered?.() ?? answeredIds(props.hub.events()); return waiting(s()).filter((d) => !done.has(d.id)); });
   // the sidebar's right-click menu: end a task that can't go on without opening it
-  const endTask = async (id: string, done: boolean) => {
-    const running = (s()?.active ?? []).some((a) => a.id === id);
-    if (await confirmEndTask(id, done, running)) await props.hub.api("POST", "/api/tasks/cancel", done ? { id, done: true } : { id }).catch(() => {});
-  };
+  const end = (id: string, done: boolean) => void endTask(props.hub, id, done, (s()?.active ?? []).some((a) => a.id === id));
   const taskItems = (id: string) => [
-    <MenuRow testID={`side-done-${id}`} icon="check" label={L("Mark as done", "标记完成")} onSelect={() => void endTask(id, true)} />,
-    <MenuRow testID={`side-cancel-${id}`} icon="close" danger label={L("Cancel task", "取消任务")} onSelect={() => void endTask(id, false)} />,
+    <MenuRow testID={`side-done-${id}`} icon="check" label={L("Mark as done", "标记完成")} disabled={endingTasks().has(id)} onSelect={() => end(id, true)} />,
+    <MenuRow testID={`side-cancel-${id}`} icon="close" danger label={L("Cancel task", "取消任务")} disabled={endingTasks().has(id)} onSelect={() => end(id, false)} />,
   ];
   const queue = () => {
     const q = s()?.tasks;
@@ -3213,33 +3287,33 @@ function Sidebar(props: {
           <IconButton icon="sidebar" size={props.chrome && desktopChrome ? "sm" : undefined} label={L("Hide sidebar", "隐藏侧栏")} tooltip={false} onPress={() => props.onCollapse?.()} />
         </If>
       </View>
-      {/* The list fades out under the header and above the account row (`EDGE_FADE`), neither parted from it by a
-          hairline, rather than being cut off at its edges; its ends clear the fades, so its first and last rows read in
-          full at rest. The top fade is on a view around the scroll: a view takes one mask. */}
-      <View style={{ flex: 1, minWidth: 0, maskImage: fadeTop() }}>
-      <Scroll testID="sidebar-scroll" style={{ flex: 1, minWidth: 0, maskImage: fadeBottom() }}>
+      {/* Native NSH fading edges keep the scroll indicator completely unmasked. */}
+      <Scroll testID="sidebar-scroll" fadingEdgeLength={16} style={{ flex: 1, minWidth: 0 }}>
         {/* Keep intrinsic text widths from expanding the scrollable content. */}
         <View style={{ width: "100%", minWidth: 0, overflow: "hidden", paddingBottom: 16 }}>
-          <View style={{ paddingTop: EDGE_FADE }}>
+          <View style={{ paddingTop: 4 }}>
             <SidebarRow onPress={props.onHome} selected={props.home()} title={L("Channel", "主会话")} menu={<>
               <MenuRow testID="read-all" disabled={!props.unread()} label={L("Mark all as read", "全部标为已读")} onSelect={props.onReadAll} />
             </>}>
-              <Icon name="chat" size={17} tint={props.home() ? colors.text : colors.muted} />
-              <Text style={{ ...rowText(), fontWeight: "600" }}>{L("Channel", "主会话")}</Text>
+              <Icon name="chat" size={15} weight={1.75} tint={props.home() ? colors.text : colors.muted} />
+              <Text style={{ ...rowText(), fontWeight: "500" }}>{L("Channel", "主会话")}</Text>
               <If when={waits().length && !props.unread()}>
-                <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>{L(`${waits().length} to decide`, `${waits().length} 待决定`)}</Text>
+                <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{L(`${waits().length} to decide`, `${waits().length} 待决定`)}</Text>
               </If>
               <If when={props.unread()}>
                 <Count testID="channel-unread" accessibilityLabel={L(`${props.unread()} unread`, `${props.unread()} 条未读`)} value={props.unread()} />
               </If>
             </SidebarRow>
-            <SidebarRow onPress={props.onReports} selected={props.reports()} title={L("Reports", "报告")}>
-              <Icon name="document" size={17} tint={props.reports() ? colors.text : colors.muted} />
-              <Text testID="sidebar-reports" style={{ ...rowText(), color: colors.muted }}>{L("Reports", "报告")}</Text>
-            </SidebarRow>
-            <SidebarRow onPress={props.onTasks} selected={props.tasks()} title={L("All tasks", "全部任务")}>
-              <Icon name="layers" size={17} tint={colors.muted} />
-              <Text style={{ ...rowText(), color: colors.muted }}>{L("All tasks", "全部任务")}</Text>
+            <SidebarRow onPress={props.onPrs} selected={props.prs()} title="Pull Requests">
+              <Icon name="git-pr" size={15} weight={1.75} tint={props.prs() ? colors.text : prStats().ready ? colors.up : colors.muted} />
+              <Text testID="sidebar-prs" style={{ ...rowText(), fontWeight: "500" }}>Pull Requests</Text>
+              <If when={prStats().ready > 0} else={
+                <If when={prStats().conflicts > 0}>
+                  <Count value={prStats().conflicts} variant="warn" />
+                </If>
+              }>
+                <Count testID="sidebar-prs-ready" value={prStats().ready} variant="success" />
+              </If>
             </SidebarRow>
           </View>
           <SideHeading title={L("Needs your decision", "待你决定")} count={waits().length || undefined} accent />
@@ -3298,58 +3372,6 @@ function Sidebar(props: {
             </Each>
           </If>
 
-          <If when={props.channels.list().length}>
-            <SideHeading testID="side-channels" open={channelsOpen} title={L("Channels", "Channels")} count={props.channels.list().reduce((n, c) => n + props.channels.unread(c), 0) || undefined} accent />
-            <Each of={visibleChannels()} key={(c) => c.slug}>
-              {(c) => (
-                <SidebarRow onPress={() => props.onChannel(c().slug)} selected={props.channel() === c().slug} title={c().goal || c().name}>
-                  <Text style={{ width: 17, textAlign: "right", fontSize: 15, color: colors.faint }}>#</Text>
-                  <Text testID={`side-channel-${c().slug}`} style={{ ...rowText(), color: c().status === "archived" || c().stale ? colors.faint : props.channels.unread(c()) ? colors.text : colors.muted, fontWeight: props.channels.unread(c()) ? "600" : "400" }}>{c().name}</Text>
-                  <If when={props.channels.unread(c())} else={
-                    <If when={c().status !== "archived" && c().stale}>
-                      <Text style={{ fontSize: 12.5, color: colors.faint }}>{L("Quiet 7d", "7 天无动静")}</Text>
-                    </If>
-                  }>
-                    <Text testID={`side-channel-unread-${c().slug}`} style={{ fontSize: 12.5, fontWeight: "600", color: colors.accent, fontVariant: ["tabular-nums"] }}>{String(props.channels.unread(c()))}</Text>
-                  </If>
-                </SidebarRow>
-              )}
-            </Each>
-            <If when={channelsOpen() && (showMoreChannels() || hiddenChannels() > 0)}>
-              <SidebarRow onPress={() => showMoreChannels.set(!showMoreChannels())} title={L("More channels", "更多 Channel")}>
-                <View style={{ width: 17, alignItems: "flex-end" }}><Icon name={showMoreChannels() ? "chevron-down" : "chevron"} size={12} tint={colors.faint} /></View>
-                <Text testID="side-channels-more" style={{ ...rowText(), color: colors.faint }}>{showMoreChannels() ? L("Show less", "收起") : L("More", "更多")}</Text>
-                <If when={!showMoreChannels()}>
-                  <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>{String(hiddenChannels())}</Text>
-                </If>
-              </SidebarRow>
-            </If>
-            <If when={channelsOpen() && archivedChannels().length}>
-              <SidebarRow onPress={() => showArchived.set(!showArchived())} title={L("Archived channels", "已归档的 Channel")}>
-                <View style={{ width: 17, alignItems: "flex-end" }}><Icon name={showArchived() ? "chevron-down" : "chevron"} size={12} tint={colors.faint} /></View>
-                <Text testID="side-channels-archived" style={{ ...rowText(), color: colors.faint }}>{L("Archived", "已归档")}</Text>
-                <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>{String(archivedChannels().length)}</Text>
-              </SidebarRow>
-              <If when={showArchived()}>
-                <Each of={archivedChannels()} key={(c) => c.slug}>
-              {(c) => (
-                <SidebarRow onPress={() => props.onChannel(c().slug)} selected={props.channel() === c().slug} title={c().goal || c().name}>
-                  <Text style={{ width: 17, textAlign: "right", fontSize: 15, color: colors.faint }}>#</Text>
-                  <Text testID={`side-channel-${c().slug}`} style={{ ...rowText(), color: c().status === "archived" || c().stale ? colors.faint : props.channels.unread(c()) ? colors.text : colors.muted, fontWeight: props.channels.unread(c()) ? "600" : "400" }}>{c().name}</Text>
-                  <If when={props.channels.unread(c())} else={
-                    <If when={c().status !== "archived" && c().stale}>
-                      <Text style={{ fontSize: 12.5, color: colors.faint }}>{L("Quiet 7d", "7 天无动静")}</Text>
-                    </If>
-                  }>
-                    <Text testID={`side-channel-unread-${c().slug}`} style={{ fontSize: 12.5, fontWeight: "600", color: colors.accent, fontVariant: ["tabular-nums"] }}>{String(props.channels.unread(c()))}</Text>
-                  </If>
-                </SidebarRow>
-              )}
-                </Each>
-              </If>
-            </If>
-          </If>
-
           <SideHeading title={L("Machines", "机器")} count={s()?.hosts.length || undefined} />
           <Each of={s()?.hosts ?? []} key={(h) => h.host}>
             {(h) => (
@@ -3366,6 +3388,16 @@ function Sidebar(props: {
             <SideEmpty text={L("No machines online", "没有在线机器")} />
           </If>
 
+          <SideHeading title={L("More", "其他")} />
+          <SidebarRow onPress={props.onTasks} selected={props.tasks()} title={L("All tasks", "全部任务")}>
+            <Icon name="layers" size={15} tint={props.tasks() ? colors.text : colors.faint} />
+            <Text style={{ ...rowText(), fontSize: 13.5, color: props.tasks() ? colors.text : colors.muted }}>{L("All tasks", "全部任务")}</Text>
+          </SidebarRow>
+          <SidebarRow onPress={props.onReports} selected={props.reports()} title={L("Reports", "报告")}>
+            <Icon name="document" size={15} tint={props.reports() ? colors.text : colors.faint} />
+            <Text testID="sidebar-reports" style={{ ...rowText(), fontSize: 13.5, color: props.reports() ? colors.text : colors.muted }}>{L("Reports", "报告")}</Text>
+          </SidebarRow>
+
           <If when={queue().some((q) => q[1] && q[0] !== L("Done", "完成") && q[0] !== L("To approve", "待批准"))}>
             <Text style={{ fontSize: 13, color: colors.faint, paddingHorizontal: 20, paddingTop: 18, fontVariant: ["tabular-nums"] }}>
               {queue().filter((q) => q[1] && q[0] !== L("Done", "完成") && q[0] !== L("To approve", "待批准")).map((q) => `${q[0]} ${q[1]}`).join(" · ")}
@@ -3373,7 +3405,6 @@ function Sidebar(props: {
           </If>
         </View>
       </Scroll>
-      </View>
       <UpdateRow onRestart={props.onRestart} />
       {/* The account row follows the list's fade with no gap above it: the list fades straight into it. */}
       <View
@@ -3400,17 +3431,18 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; onRules: () => void
   const email = signal("");
   void Storage.getItem(KEYS.email).then((e) => email.set(isDemo(props.hub.cfg.url) ? DEMO_EMAIL : e ?? ""));
   const account = () => email().split("@")[0] ?? "";
-  // A pointer gets a compact popup at the trigger; a finger gets the sheet at the bottom with rows it can hit.
-  const touch = platform.os === "ios" || platform.os === "android";
+  // A pointer gets a compact popup at the trigger; a finger gets the sheet at the bottom with rows it can hit. A phone's
+  // browser counts too; a tablet's keeps the popup, as `Menu` makes no sheet of a window that wide.
+  const touch = platform.os === "ios" || platform.os === "android" || platform.idiom === "phone";
   /** iOS shows the system's own pull-down menu (`MenuButton`'s UIMenu) instead of the drawn one below. */
   const ios = platform.os === "ios";
   const m = touch
     ? { row: 52, padX: 16, gap: 12, icon: 20, label: 16, value: 14, avatar: 44, name: 20, mail: 14, seg: 44, segH: 44, sepX: 12 }
     // desktops: the shared menu row's measures (`menuRow`)
-    : { row: menuRow.height, padX: menuRow.padX, gap: menuRow.gap, icon: menuRow.icon, label: menuRow.label.fontSize, value: font.xs, avatar: 30, name: font.sm, mail: font.xs, seg: 28, segH: 22, sepX: menuRow.padX };
+    : { row: menuRow.height, padX: menuRow.padX, gap: menuRow.gap, icon: menuRow.icon, label: menuRow.label.fontSize, value: font.xs, avatar: 30, name: font.sm, mail: font.xs, seg: 26, segH: 22, sepX: menuRow.padX };
   const sheet = (): ViewStyle => ({ left: 12, right: 12, bottom: Math.max(12, safeArea().bottom), padding: 12 });
   const surface = (): ViewStyle => touch
-    // Android: opaque, as the sheet sits over the sidebar's own rows.
+    // Android and phone browsers: opaque, as the sheet sits over the sidebar's own rows.
     ? { backgroundColor: colors.raised, borderRadius: corner.sheet, borderCurve: "continuous", boxShadow: "0 10px 40px rgba(0,0,0,0.18)", ...sheet() }
     // No minWidth here: the language submenu takes this same style and should fit its rows; the menu gets its width from its header.
     // Windows: a popup's layer does not see the window under it, so its blur has nothing to blur; it stays all but opaque.
@@ -3419,7 +3451,7 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; onRules: () => void
   const label = (text: string) => <Text style={{ flex: 1, minWidth: 0, fontSize: m.label, color: colors.text, ...(touch ? {} : { numberOfLines: 1 }) }}>{text}</Text>;
   const lead = (name: IconName) => <Icon name={name} size={m.icon} tint={colors.muted} />;
   const sep = () => <MenuSep />;
-  /** A group of rows on Android's sheet. */
+  /** A group of rows on the drawn sheet. */
   const group = () => colors.surface;
   /** The current appearance's segment: a raised field (iOS shows the system menu's checks instead). */
   const selectedSegment = (): ViewStyle => ({ backgroundColor: colors.field, boxShadow: "0 1px 2px rgba(0,0,0,0.14)" });
@@ -3449,6 +3481,8 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; onRules: () => void
   const menuLabel = () => L("Account menu", "用户菜单");
   /** The menu is open: its trigger keeps its hover fill meanwhile, so the bar reads as the one the menu belongs to. */
   const menuShown = signal(false);
+  /** Exact laid-out width of the sidebar trigger so the popup aligns cleanly with the sidebar's edges. */
+  const triggerWidth = signal(220);
   const triggerStyle = (): ViewStyle => ({ ...(menuShown() ? hovered() : {}), width: "100%", flexDirection: "row", alignItems: "center", gap: 8, minHeight: touch ? 44 : 36, paddingLeft: 10, paddingRight: 10, borderRadius: radius.control, borderCurve: "continuous" });
   const triggerContent = () => <>
     <Text testID="user-account" style={{ flex: 1, fontSize: 13, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>{account() || L("Account", "账户")}</Text>
@@ -3483,6 +3517,9 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; onRules: () => void
           grabber
           accessibilityLabel={menuLabel()}
         >
+          {/* The sheet's glass alone leaves the page behind readable between the rows: a wash over it, as the drawer's. It
+              goes on under the home indicator, below the dialog's content; the sheet clips it. */}
+          <View style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: -80, backgroundColor: alpha(colors.popover, 0.92), pointerEvents: "none" }} />
           <View testID="user-sheet" onLayout={({ bounds }) => height.set(Math.ceil(bounds.size.height))} style={{ paddingTop: 28, paddingBottom: 4 }}>
             <If when={page() === "language"} else={
               <View style={{ gap: 16 }}>
@@ -3540,13 +3577,20 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; onRules: () => void
       popupStartingStyle={touch ? undefined : menuEnter("top")}
       backdropClass="bg-scrim"
       trigger={
-        <View role="button" testID="user-menu" accessibilityLabel={menuLabel()} hoverStyle={hovered()} style={triggerStyle()}>
+        <View
+          role="button"
+          testID="user-menu"
+          accessibilityLabel={menuLabel()}
+          hoverStyle={hovered()}
+          onLayout={({ bounds }) => { if (bounds.size.width > 0) triggerWidth.set(Math.round(bounds.size.width)); }}
+          style={triggerStyle()}
+        >
           {triggerContent()}
         </View>
       }
     >
-      <View>
-      <View style={{ ...(touch ? {} : { minWidth: 254 }), flexDirection: "row", alignItems: "center", gap: touch ? 12 : 10, paddingHorizontal: m.padX, paddingTop: touch ? 12 : 6, paddingBottom: touch ? 24 : 7 }}>
+      <View style={touch ? undefined : { width: Math.max(180, triggerWidth() - 10) }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: touch ? 12 : 10, paddingHorizontal: m.padX, paddingTop: touch ? 12 : 6, paddingBottom: touch ? 24 : 7 }}>
         <View style={{ flex: 1, minWidth: 0, gap: touch ? 4 : 1 }}>
           <Text style={{ fontSize: m.name, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{account() || L("Account", "账户")}</Text>
           <If when={revealed() && email()}>
@@ -3683,24 +3727,25 @@ function Chip(props: { label: string; on: boolean; onPress: () => void; testID?:
       accessibilityLabel={props.accessibilityLabel}
       accessibilityState={{ selected: props.on }}
       onPress={props.onPress}
-      hoverStyle={props.on ? undefined : hovered()}
-      focusStyle={focusRing()}
+      hoverStyle={props.on ? undefined : { backgroundColor: colors.glassHover }}
+      focusVisibleStyle={focusRing()}
       style={{
-        minHeight: touch ? 40 : 34,
-        minWidth: 34,
+        minHeight: touch ? 36 : 26,
+        minWidth: 32,
         justifyContent: "center",
         alignItems: "center",
-        paddingHorizontal: 12,
-        borderRadius: radius.control,
-        borderCurve: "continuous",
-        borderWidth: 0.5,
-        borderColor: props.on ? alpha(colors.text, 0.2) : surfaceEdge(),
-        backgroundColor: props.on ? tints.accent : colors.surface,
+        paddingHorizontal: 11,
+        borderRadius: 999,
+        borderCurve: "circular",
+        borderWidth: props.on ? 0 : 0.5,
+        borderColor: colors.glassRim,
+        backgroundColor: props.on ? colors.accentFill : "transparent",
+        cursor: "default",
         transitionProperty: "background-color, border-color",
         transitionDuration: 120,
       }}
     >
-      <Text style={{ textAlign: "center", fontSize: 14, fontWeight: props.on ? "600" : "400", color: props.on ? colors.accent : colors.text }}>{props.label}</Text>
+      <Text style={{ textAlign: "center", fontSize: 12.5, fontWeight: props.on ? "600" : "500", color: props.on ? colors.onAccent : colors.text }}>{props.label}</Text>
     </View>
   );
 }
@@ -3728,8 +3773,8 @@ function PrimaryBadge(props: { host: string }) {
   );
 }
 
-function HostPriorityRows(props: { hosts: { host: string; priority: number; primary?: boolean }[]; save: (patch: Record<string, unknown>) => Promise<void>; row: (host: string, index: number, input: JSX.Element, primary: boolean) => JSX.Element }) {
-  const draft = signal<Record<string, number>>({});
+function HostPriorityRows(props: { hosts: { host: string; priority: number; primary?: boolean }[]; settings: Settings; row: (host: string, index: number, input: JSX.Element, primary: boolean) => JSX.Element }) {
+  const draft = props.settings.drafts.priority;
   const busy = signal(false);
   const value = (h: { host: string; priority: number }) => draft()[h.host] ?? h.priority;
   const changed = () => Object.entries(draft()).filter(([host, v]) => props.hosts.find((h) => h.host === host)?.priority !== v);
@@ -3737,13 +3782,14 @@ function HostPriorityRows(props: { hosts: { host: string; priority: number; prim
     const table = Object.fromEntries(changed());
     if (!Object.keys(table).length || busy()) return;
     busy.set(true);
-    try { await props.save({ fleet: { host_priority: table } }); draft.set({}); } finally { busy.set(false); }
+    if (await props.settings.save({ fleet: { host_priority: table } })) dropSaved(draft, table);
+    busy.set(false);
   };
   return (
     <>
       <Each of={props.hosts}>
         {(h, i) => props.row(h().host, i(), (
-          <PriorityInput host={h().host} value={value(h())} onChange={(v) => draft.update((d) => ({ ...d, [h().host]: v }))} />
+          <PriorityInput host={h().host} value={value(h())} onChange={(v) => setDraft(draft, h().host, v, h().priority)} />
         ), !!h().primary)}
       </Each>
       <If when={changed().length > 0}>
@@ -3757,53 +3803,56 @@ function HostPriorityRows(props: { hosts: { host: string; priority: number; prim
 }
 type HostRow = { host: string; priority: number; primary?: boolean; tags?: string[]; caps?: string[] };
 /** What a machine can do, as the scheduler sees it: its OS plus every tag it reported (detected or the owner's). */
-const hostAbilities = (h: HostRow) => (h.caps ?? []).filter((c) => !/^(host|arch|cli):/.test(c)).map((c) => c.replace(/^os:/, ""));
+const hostAbilities = (h: HostRow) => [...new Set((h.caps ?? []).filter((c) => !/^(host|arch|cli):/.test(c)).map((c) => c.replace(/^os:/, "")))];
 const tagsText = (tags: string[] | undefined) => (tags ?? []).join(", ");
 const tagsList = (text: string) => [...new Set(text.split(/[\s,]+/).map((t) => t.trim().toLowerCase()).filter(Boolean))];
 /** Machine tags: what each machine can do (Android emulator, iOS simulator, Windows guest, benchmarks…). Tasks name a tag in
- *  `requires`, so the scheduler only sends Android work to a machine tagged android. Edits stay a draft until Save. */
-function HostTagRows(props: { hosts: HostRow[]; save: (patch: Record<string, unknown>) => Promise<void> }) {
-  const draft = signal<Record<string, string>>({});
-  const busy = signal(false);
-  const changed = () => Object.entries(draft()).filter(([host, v]) => tagsText(tagsList(v)) !== tagsText(props.hosts.find((h) => h.host === host)?.tags));
-  const commit = async () => {
-    const table = Object.fromEntries(changed().map(([h, v]) => [h, tagsList(v)]));
-    if (!Object.keys(table).length || busy()) return;
-    busy.set(true);
-    try { await props.save({ fleet: { host_tags: table } }); draft.set({}); } finally { busy.set(false); }
+ *  `requires`, so the scheduler only sends Android work to a machine tagged android. Edits stay a draft until Save, which
+ *  sits in the row being edited: with several machines the end of the list is out of sight. */
+function HostTagRows(props: { hosts: HostRow[]; settings: Settings }) {
+  const draft = props.settings.drafts.tags;
+  const saving = signal<string[]>([]);
+  const changed = (h: HostRow) => draft()[h.host] !== undefined && tagsText(tagsList(draft()[h.host])) !== tagsText(h.tags);
+  const commit = async (h: HostRow) => {
+    const { host } = h;
+    if (!changed(h) || saving().includes(host)) return;
+    const text = draft()[host];
+    saving.update((s) => [...s, host]);
+    if (await props.settings.save({ fleet: { host_tags: { [host]: tagsList(text) } } })) dropSaved(draft, { [host]: text });
+    saving.update((s) => s.filter((x) => x !== host));
   };
   return (
-    <>
-      <Each of={props.hosts}>
-        {(h, i) => (
-          <View testID={`tags-row-${h().host}`} style={{ gap: 8, paddingHorizontal: 14, paddingVertical: 11, borderTopWidth: i() === 0 ? 0 : 1, borderColor: colors.border }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              <Text style={{ fontSize: 14.5, color: colors.text, marginRight: 4 }}>{h().host}</Text>
-              <Each of={hostAbilities(h())}>{(t) => <Badge label={t()} variant="neutral" size="sm" />}</Each>
-            </View>
+    <Each of={props.hosts} key={(h) => h.host}>
+      {(h, i) => (
+        <SettingsItem testID={`tags-row-${h().host}`} first={i() === 0} style={{ gap: 8 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+            <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text, marginRight: 4 }}>{h().host}</Text>
+            <Each of={hostAbilities(h())}>{(t) => <Badge label={t()} variant="neutral" size="sm" pill />}</Each>
+          </View>
+          <View style={{ flexDirection: touch ? "column" : "row", gap: 8 }}>
             <Input
               autoComplete="off"
               autoCorrect={false}
               testID={`tags-${h().host}`}
               accessibilityLabel={L(`Tags of ${h().host}`, `${h().host} 的标签`)}
               value={draft()[h().host] ?? tagsText(h().tags)}
-              onChange={({ value }) => draft.update((d) => ({ ...d, [h().host]: value }))}
+              onChange={({ value }) => setDraft(draft, h().host, value, tagsText(h().tags))}
+              submitBehavior="submit"
+              onSubmit={() => void commit(h())}
               placeholder={L("e.g. android, bench, windows-vm", "例如：android, bench, windows-vm")}
               class="placeholder:text-faint"
               hoverStyle={fieldHover()}
               focusStyle={fieldFocus()}
-              style={{ ...fieldLook(), height: size.field, fontSize: controlFont }}
+              style={{ ...fieldLook(), ...(touch ? {} : { flex: 1, minWidth: 0 }), height: touch ? size.field : 28, fontSize: 12.5, borderRadius: 6 }}
             />
+            <If when={changed(h())}>
+              <DraftActions testID={`tags-${h().host}`} busy={saving().includes(h().host)} onSave={() => void commit(h())}
+                onDiscard={() => setDraft(draft, h().host, "", "")} />
+            </If>
           </View>
-        )}
-      </Each>
-      <If when={changed().length > 0}>
-        <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, paddingHorizontal: 16, paddingVertical: 12 }}>
-          <Button testID="tags-reset" label={L("Discard", "放弃")} variant="ghost" disabled={busy()} onPress={() => draft.set({})} />
-          <Button testID="tags-save" label={L("Save", "保存")} variant="primary" disabled={busy()} onPress={commit} />
-        </View>
-      </If>
-    </>
+        </SettingsItem>
+      )}
+    </Each>
   );
 }
 const TAGS_HINT = () => L(
@@ -3845,9 +3894,17 @@ const cliDetail = (c: string[]) => {
 type DropdownOption = { id: string; label: string; detail?: string; testID?: string };
 
 /** A labelled value that opens a menu of its choices (each with a line saying what it means). */
+/** Nex-style borderless pop-up select: clean value and a subtle 20pt round chevron badge, with compact right-sized glass menu. */
 function Dropdown(props: { label: string; value: string; options: DropdownOption[]; selected: string; onPick: (id: string) => void; testID?: string }) {
+  const open = signal(false);
+  dialogLayer(open, () => open.set(false));
+  const hasDetail = () => props.options.some((o) => !!o.detail);
+  const longest = () => Math.max(0, ...props.options.map((o) => o.label.length));
+  const width = () => hasDetail() ? { minWidth: 230, maxWidth: 310 } : { minWidth: Math.min(240, Math.max(148, Math.ceil(longest() * 10) + 46)), maxWidth: 260 };
   return (
     <Menu
+      open={open()}
+      onOpenChange={({ open: v }) => open.set(v)}
       align="end"
       offset={6}
       margin={8}
@@ -3857,17 +3914,18 @@ function Dropdown(props: { label: string; value: string; options: DropdownOption
           role="button"
           testID={props.testID}
           accessibilityLabel={`${props.label}${L(": ", "：")}${props.value}`}
-          // The look of a secondary `Button`: the field's fill and a hairline edge, at a control's height
-          hoverStyle={{ backgroundColor: colors.field, borderColor: alpha(colors.text, edge.hover) }}
-          style={{ flexDirection: "row", alignItems: "center", gap: 6, height: size.control, paddingLeft: 12, paddingRight: 10, borderRadius: corner.control, borderCurve: "continuous", borderWidth: 1, borderColor: alpha(colors.text, edge.rest), backgroundColor: colors.field, cursor: "default" }}
+          hoverStyle={{ backgroundColor: colors.glassHover }}
+          activeStyle={{ backgroundColor: colors.glassPressed }}
+          style={{ flexDirection: "row", alignItems: "center", gap: 6, height: touch ? 36 : 28, paddingLeft: 8, paddingRight: 4, borderRadius: 14, borderCurve: "circular", cursor: "default", transitionProperty: "background-color", transitionDuration: 120 }}
         >
-          <Text style={{ fontSize: font.xs, color: colors.muted }}>{props.label}</Text>
-          <Text style={{ fontSize: font.sm, fontWeight: "500", color: colors.text }}>{props.value}</Text>
-          <Icon name="chevron-down" size={12} tint={colors.muted} />
+          <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>{props.value}</Text>
+          <View style={{ width: 20, height: 20, borderRadius: 10, backgroundColor: alpha(colors.text, isDark() ? 0.11 : 0.07), alignItems: "center", justifyContent: "center" }}>
+            <Icon name="chevron-down" size={11} tint={colors.muted} />
+          </View>
         </View>
       }
     >
-      <MenuPanel style={{ minWidth: 260, maxWidth: 340 }}>
+      <MenuPanel style={width()}>
       <Each of={props.options}>
         {(o) => (
           <MenuRow testID={o().testID} label={o().label} detail={o().detail} checked={o().id === props.selected}
@@ -4004,76 +4062,91 @@ function Steps(props: { steps: string[] }) {
 function NotifySettings(props: { push: Push; view: SettingsView | null; save: (patch: Record<string, unknown>) => void; wide: boolean }) {
   const push = props.push;
   const { prefs, setPrefs, state } = notifyModel(push, () => props.view, props.save);
-  const row = (): ViewStyle => ({ gap: 12, paddingHorizontal: 16, paddingVertical: 14, borderTopWidth: 0.5, borderTopColor: cardEdge() });
   return (
-    <Group title={L("Notifications", "通知")} hint={systemNotifications() ? L("While Noop is running, decisions that need you appear as system notifications. Click one to jump to it.", "Noop 运行时，需要你拍板的事会发系统通知，点开直接到这一条。") : L("Decisions that need you are pushed to your phone. You can pick an option right from the notification.", "需要你拍板的事推送到手机；通知上可以直接选择选项。")}>
-      <View style={{ gap: 12, paddingHorizontal: 16, paddingVertical: 14 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-          <Indicator status={push.info()?.subscribed ? "online" : push.info()?.permission === "denied" ? "error" : "idle"} />
-          <View style={{ flex: 1, gap: 2 }}>
-            <Text style={{ fontSize: 15.5, fontWeight: "600", color: colors.text }}>{push.info()?.device ?? L("This device", "本设备")}</Text>
-            <Text testID="push-state" style={{ fontSize: 13.5, color: colors.muted }}>{state()}</Text>
+    <View style={{ gap: 22 }}>
+      <Group
+        title={L("This device", "本设备通知")}
+        hint={systemNotifications() ? L("While Noop is running, decisions that need you appear as system notifications. Click one to jump to it.", "Noop 运行时，需要你拍板的事会发系统通知，点开直接到这一条。") : L("Decisions that need you are pushed to your phone. You can pick an option right from the notification.", "需要你拍板的事推送到手机；通知上可以直接选择选项。")}
+      >
+        <SettingsItem first style={{ gap: 10 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+            <Indicator status={push.info()?.subscribed ? "online" : push.info()?.permission === "denied" ? "error" : "idle"} />
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>{push.info()?.device ?? L("This device", "本设备")}</Text>
+              <Text testID="push-state" style={{ fontSize: 11.5, lineHeight: 16, color: colors.muted }}>{state()}</Text>
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <If
+                when={push.info()?.subscribed}
+                else={<Button testID="push-enable" size="sm" pill label={L("Turn on notifications", "开启通知")} variant="primary" loading={push.busy()} disabled={!push.canAsk()} onPress={push.enable} />}
+              >
+                <Button testID="push-test" size="sm" pill label={L("Send test", "发测试通知")} variant="secondary" loading={push.busy()} onPress={push.test} />
+                <Button testID="push-disable" size="sm" pill label={L("Turn off", "关闭")} variant="ghost" onPress={push.disable} />
+              </If>
+            </View>
           </View>
-        </View>
-        <If when={push.needsHomeScreen()}>
-          <View style={{ gap: 10, padding: 14, borderRadius: radius.inset, backgroundColor: colors.inset, borderWidth: 1, borderColor: colors.line }}>
-            <Text style={{ fontSize: 15, fontWeight: "600", color: colors.text }}>{L("Turn on notifications on iPhone", "在 iPhone 上开启通知")}</Text>
-            <Steps steps={[L("In Safari, tap the Share button at the bottom", "在 Safari 里点底部的「分享」按钮"), L("Choose “Add to Home Screen”, then tap “Add”", "选「添加到主屏幕」，再点「添加」"), L("Open Noop from the Home Screen, sign in, and tap “Turn on notifications” here", "从主屏幕打开 Noop，登录后回到这里点「开启通知」")]} />
-          </View>
-        </If>
-        <If when={push.info()?.permission === "denied" && !push.needsHomeScreen()}>
-          <Text style={{ fontSize: 14, lineHeight: 21, color: colors.muted }}>{systemNotifications() ? L("Allow Noop in System Settings → Notifications, then come back and turn them on.", "在系统设置 → 通知里允许 Noop，再回来开启。") : L("Allow Noop in the browser’s site settings (or System Settings → Notifications), then reload and turn them on.", "在浏览器的网站设置（或系统设置 → 通知）里允许 Noop，然后刷新页面再开启。")}</Text>
-        </If>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-          <If
-            when={push.info()?.subscribed}
-            else={<Button testID="push-enable" label={L("Turn on notifications", "开启通知")} icon="bell" variant="primary" loading={push.busy()} disabled={!push.canAsk()} onPress={push.enable} />}
-          >
-            <Button testID="push-test" label={L("Send test notification", "发送测试通知")} icon="bell" loading={push.busy()} onPress={push.test} />
-            <Button testID="push-disable" label={L("Turn off on this device", "关闭本设备通知")} variant="ghost" onPress={push.disable} />
+          <If when={push.needsHomeScreen()}>
+            <View style={{ gap: 8, padding: 12, borderRadius: 8, backgroundColor: colors.inset }}>
+              <Text style={{ fontSize: 13, fontWeight: "600", color: colors.text }}>{L("Turn on notifications on iPhone", "在 iPhone 上开启通知")}</Text>
+              <Steps steps={[L("In Safari, tap the Share button at the bottom", "在 Safari 里点底部的「分享」按钮"), L("Choose “Add to Home Screen”, then tap “Add”", "选「添加到主屏幕」，再点「添加」"), L("Open Noop from the Home Screen, sign in, and tap “Turn on notifications” here", "从主屏幕打开 Noop，登录后回到这里点「开启通知」")]} />
+            </View>
           </If>
-        </View>
-        <If when={push.note()}>
-          <Text testID="push-note" style={{ fontSize: 14, lineHeight: 20, color: colors.danger }}>{push.note()}</Text>
-        </If>
-      </View>
+          <If when={push.info()?.permission === "denied" && !push.needsHomeScreen()}>
+            <Text style={{ fontSize: 12, lineHeight: 17, color: colors.muted }}>{systemNotifications() ? L("Allow Noop in System Settings → Notifications, then come back and turn them on.", "在系统设置 → 通知里允许 Noop，再回来开启。") : L("Allow Noop in the browser’s site settings (or System Settings → Notifications), then reload and turn them on.", "在浏览器的网站设置（或系统设置 → 通知）里允许 Noop，然后刷新页面再开启。")}</Text>
+          </If>
+          <If when={push.note()}>
+            <Text testID="push-note" style={{ fontSize: 12, lineHeight: 17, color: colors.danger }}>{push.note()}</Text>
+          </If>
+        </SettingsItem>
+      </Group>
+
       <If when={props.view}>
-        <View style={row()}>
-          <Text style={{ fontSize: 14, fontWeight: "600", color: colors.muted }}>{L("What to push", "推送哪些")}</Text>
+        <Group title={L("What to push", "推送类型")}>
           <Each of={NOTIFY_KINDS()}>
-            {(k) => (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 12, minHeight: 36 }}>
-                <Text style={{ flex: 1, fontSize: 15.5, color: colors.text }}>{k()[1]}</Text>
-                <Switch
-                  testID={`notify-${k()[0]}`}
-                  label={k()[1]}
-                  checked={prefs().kinds[k()[0]]}
-                  onChange={(on) => setPrefs({ kinds: { ...prefs().kinds, [k()[0]]: on } })}
-                />
-              </View>
+            {(k, i) => (
+              <SettingsRow
+                first={i() === 0}
+                label={k()[1]}
+                control={
+                  <Switch
+                    testID={`notify-${k()[0]}`}
+                    label={k()[1]}
+                    checked={prefs().kinds[k()[0]]}
+                    onChange={(on) => setPrefs({ kinds: { ...prefs().kinds, [k()[0]]: on } })}
+                  />
+                }
+              />
             )}
           </Each>
-        </View>
-        <View style={row()}>
-          <View style={{ gap: 2 }}>
-            <Text style={{ fontSize: 14, fontWeight: "600", color: colors.muted }}>{L("Quiet hours", "免打扰时段")}</Text>
-            <Text style={{ fontSize: 13, color: colors.faint }}>{L(`Recorded but not pushed during these hours (time zone ${prefs().tz})`, `这段时间只记下，不推送（时区 ${prefs().tz}）`)}</Text>
-          </View>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            <Each of={QUIET_PRESETS()}>
-              {(q) => (
-                <Chip
-                  testID={`quiet-${quietKey(q().value)}`}
-                  label={q().label}
-                  on={quietKey(q().value) === quietKey(prefs().quiet_hours)}
-                  onPress={() => setPrefs({ quiet_hours: q().value })}
-                />
-              )}
-            </Each>
-          </View>
-        </View>
+        </Group>
+
+        <Group
+          title={L("Quiet hours", "免打扰时段")}
+          hint={L(`Recorded but not pushed during these hours (time zone ${prefs().tz}).`, `这段时间只记录，不推送通知（时区 ${prefs().tz}）。`)}
+        >
+          <SettingsRow
+            first
+            stacked={touch}
+            label={L("Schedule", "免打扰窗口")}
+            control={
+              <Segmented<string>
+                accessibilityLabel={L("Quiet hours", "免打扰时段")}
+                value={quietKey(prefs().quiet_hours)}
+                onChange={(k) => {
+                  const found = QUIET_PRESETS().find((q) => quietKey(q.value) === k);
+                  if (found) setPrefs({ quiet_hours: found.value });
+                }}
+                options={QUIET_PRESETS().map((q) => ({
+                  value: quietKey(q.value),
+                  label: q.label,
+                  testID: `quiet-${quietKey(q.value)}`,
+                }))}
+              />
+            }
+          />
+        </Group>
       </If>
-    </Group>
+    </View>
   );
 }
 
@@ -4128,7 +4201,8 @@ function createSettings(hub: Hub) {
         loading = false;
       });
   };
-  async function save(patch: Record<string, unknown>) {
+  /** Whether it was saved. What a control was editing must stay in it until this says so. */
+  async function save(patch: Record<string, unknown>): Promise<boolean> {
     revision++;
     error.set("");
     toast.dismiss();
@@ -4140,8 +4214,11 @@ function createSettings(hub: Hub) {
       const request = writes.then(() => hub.settings(patch));
       writes = request.then(() => {}, () => {});
       confirmed = await request;
+      return true;
     } catch (e) {
       error.set(e instanceof Error ? e.message : String(e));
+      toast.show(error(), "danger"); // the page's own line is at its top, often scrolled away
+      return false;
     } finally {
       pending.splice(pending.indexOf(item), 1);
       refresh();
@@ -4151,6 +4228,17 @@ function createSettings(hub: Hub) {
       }
     }
   }
+  /** Edits that wait for their Save. Kept here, not in the page: another tab, or closing the window, does not drop them. */
+  const drafts = {
+    tags: signal<Record<string, string>>({}),
+    priority: signal<Record<string, number>>({}),
+    slackSignature: signal<string | undefined>(undefined),
+    discordSignature: signal<string | undefined>(undefined),
+    discordKeywords: signal<string | undefined>(undefined),
+    repo: signal(""),
+    /** What to add to and take off the list, not a copy of it: a copy would undo what another device changed meanwhile. */
+    allowIps: signal<{ add: string[]; remove: string[] }>({ add: [], remove: [] }),
+  };
   // the command being added in 常用指令 (kept here: the settings page may be laid out again while typing)
   /** The command editor: `editing` is undefined when closed, "" for a new command, else the name being edited. */
   const commandDraft = { name: signal(""), text: signal(""), editing: signal<string | undefined>(undefined), note: signal("") };
@@ -4206,36 +4294,60 @@ function createSettings(hub: Hub) {
     const r = await hub.api("DELETE", `/api/mcp-oauth?name=${encodeURIComponent(name)}`);
     if (r.ok && Array.isArray(r.data.servers)) { oauth.set(r.data.servers as never); toast.show(L("Signed out", "已退出登录")); }
   };
-  return { view, error, toast, saving, load, save, commandDraft, mcpDraft, tab, secrets, loadSecrets, putSecret, revealSecrets, hostAccounts, secretDraft, oauth, oauthBusy, loadOAuth, signIn, signOut };
+  return { view, error, toast, saving, load, save, drafts, commandDraft, mcpDraft, tab, secrets, loadSecrets, putSecret, revealSecrets, hostAccounts, secretDraft, oauth, oauthBusy, loadOAuth, signIn, signOut };
 }
 type Settings = ReturnType<typeof createSettings>;
+
+/** Send a field's draft. It leaves the field only once it was saved, and only if nothing was typed meanwhile. */
+async function saveDraft(draft: Signal<string | undefined>, send: (value: string) => Promise<boolean>) {
+  const sent = untracked(draft);
+  if (sent !== undefined && (await send(sent)) && untracked(draft) === sent) draft.set(undefined);
+}
+/** The same for a table of drafts, one per machine. */
+function dropSaved<T>(draft: Signal<Record<string, T>>, sent: Record<string, T>) {
+  draft.update((d) => Object.fromEntries(Object.entries(d).filter(([k, v]) => !(k in sent) || v !== sent[k])));
+}
+/** One machine's draft changed. Put back to the saved value it is no edit any more, so it must not hide a later change made elsewhere. */
+function setDraft<T>(draft: Signal<Record<string, T>>, key: string, value: T, saved: T) {
+  draft.update((d) => { const { [key]: _, ...rest } = d; return value === saved ? rest : { ...rest, [key]: value }; });
+}
+/** Discard and Save, beside the edits they act on. */
+function DraftActions(props: { testID: string; saveID?: string; busy?: boolean; onDiscard: () => void; onSave: () => void }) {
+  return (
+    <View style={{ flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 6 }}>
+      <Button testID={`${props.testID}-discard`} size="sm" pill label={L("Discard", "放弃")} variant="ghost" disabled={props.busy} onPress={props.onDiscard} />
+      <Button testID={props.saveID ?? `${props.testID}-save`} size="sm" pill label={L("Save", "保存")} variant="primary" disabled={props.busy} onPress={props.onSave} />
+    </View>
+  );
+}
 
 /** The sections of the wide settings page, in its sidebar's order. */
 const SETTINGS_TABS = () => [
   ["notify", L("Notifications", "通知"), "bell"],
-  ["members", L("Members", "成员"), "chat"],
-  ["routines", L("Routines", "例行任务"), "play"],
+  ["members", L("Members", "成员"), "users"],
+  ["routines", L("Routines", "例行任务"), "routine"],
   ["parallel", L("Parallelism", "并行"), "layers"],
   ["commands", L("Commands", "常用指令"), "terminal"],
   ["mcp", "MCP", "components"],
-  ["claude", L("AI accounts", "AI 账号"), "lock"],
-  ["slack", "Slack", "reply"],
+  ["claude", L("AI accounts", "AI 账号"), "key"],
+  ["slack", "Slack", "hash"],
   ["discord", "Discord", "chat"],
+  ["github", "GitHub", "github"],
   ["storage", L("Storage", "存储"), "photos"],
-  ["version", L("Version", "版本"), "github"],
+  ["version", L("Version", "版本"), "package"],
   ["rules", L("Rules & memory", "规则与记忆"), "scroll"],
-  ["account", L("Account", "账号与连接"), "lock"],
+  ["account", L("Account", "账号与连接"), "user"],
 ] as const;
 type SettingsTab = ReturnType<typeof SETTINGS_TABS>[number][0];
 
 /** Each section's icon tile color, as the system's Settings colors its sections. */
 const TAB_TILE: Record<SettingsTab | "general", TileColor> = {
   notify: "red", members: "purple", routines: "orange", parallel: "teal", commands: "gray", mcp: "indigo",
-  claude: "clay", slack: "blue", discord: "indigo", storage: "pink", version: "green", rules: "brown", account: "blue", general: "blue",
+  claude: "clay", slack: "blue", discord: "indigo", github: "gray", storage: "pink", version: "green", rules: "brown", account: "blue", general: "blue",
 };
 
 /** The sidebar's groups of sections (the account sits above them, as the connection card). */
-const SETTINGS_GROUPS: SettingsTab[][] = [["notify"], ["members", "routines", "parallel"], ["commands", "mcp", "claude", "slack", "discord"], ["storage", "version", "rules"]];
+const SETTINGS_GROUPS: SettingsTab[][] = [["notify"], ["members", "routines", "parallel"], ["commands", "mcp", "claude", "slack", "discord", "github"], ["storage", "version", "rules"]];
 
 /** Words that find a section in the settings search besides its name (what is on its page), in both languages. */
 const TAB_WORDS: Record<SettingsTab, string> = {
@@ -4248,6 +4360,7 @@ const TAB_WORDS: Record<SettingsTab, string> = {
   claude: "token api key subscription account 令牌 订阅 账号",
   slack: "messages reply mentions dm token workspace 消息 回复 提及 私信 令牌 工作区",
   discord: "community server bot channels forum digest questions 社区 服务器 机器人 频道 论坛 汇总 问题",
+  github: "pull requests pr repos repositories merge squash 仓库 合并 评审 项目",
   storage: "images media retention 图片 保留 媒体",
   version: "update upgrade machines code 更新 升级 代码",
   rules: "memory preferences decisions 记忆 偏好 决策",
@@ -4286,48 +4399,117 @@ const connLabel = (c: string) => c === "live" ? L("Connected", "已连接") : c 
 const connStatus = (c: string): IndicatorStatus => c === "live" ? "online" : c === "unauthorized" || c === "blocked" ? "error" : "waiting";
 
 /** The wide (desktop, tablet, wide browser) settings page. */
-function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: boolean; onRules: () => void; onConnection: () => void; onDisconnect: () => void; onMachine: (host: string) => void }) {
+function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: boolean; inWindow?: boolean; windowFocused?: () => boolean; onClose?: () => void; onRules: () => void; onConnection: () => void; onDisconnect: () => void; onMachine: (host: string) => void }) {
   const { view, error, save } = props.settings;
   props.settings.load();
   const eff = () => view()?.effective;
-  const row = (): ViewStyle => ({ gap: 12, paddingHorizontal: 14, paddingVertical: 11, borderTopWidth: 0.5, borderTopColor: cardEdge() });
-  const chips: ViewStyle = { flexDirection: "row", flexWrap: "wrap", gap: 6 };
-
   const tab = props.settings.tab;
   const on = (k: SettingsTab) => tab() === k;
   const query = signal("");
+  const hist = signal<SettingsTab[]>([]);
+  const fwd = signal<SettingsTab[]>([]);
   const found = () => query().trim() ? matchTabs(query()) : new Set(SETTINGS_TABS().map((t) => t[0]));
+  const cmdEditing = () => on("commands") && props.settings.commandDraft.editing() !== undefined;
+  const goTab = (next: SettingsTab) => {
+    const cur = untracked(tab);
+    if (next === cur) return props.settings.commandDraft.editing.set(undefined); // back to the list
+    hist.update((h) => [...h, cur]);
+    fwd.set([]);
+    tab.set(next);
+  };
+  const goBack = () => {
+    if (untracked(cmdEditing)) {
+      props.settings.commandDraft.editing.set(undefined);
+      return;
+    }
+    const h = untracked(hist);
+    if (h.length > 0) {
+      fwd.update((f) => [untracked(tab), ...f]);
+      tab.set(h[h.length - 1]);
+      hist.set(h.slice(0, -1));
+    } else {
+      props.onClose?.();
+    }
+  };
+  const goFwd = () => {
+    const f = untracked(fwd);
+    if (!f.length) return;
+    hist.update((h) => [...h, untracked(tab)]);
+    tab.set(f[0]);
+    fwd.set(f.slice(1));
+  };
+  let detailScroll: ScrollRef | undefined;
+  effect(() => {
+    tab();
+    cmdEditing();
+    untracked(() => detailScroll?.scrollTo({ y: 0, animated: false }));
+  });
+  const activeTitle = () => {
+    if (cmdEditing()) {
+      const ed = props.settings.commandDraft.editing();
+      return ed === "" ? L("New command", "新建指令") : `/${ed}`;
+    }
+    return SETTINGS_TABS().find((t) => t[0] === tab())?.[1] ?? L("Settings", "设置");
+  };
+  const bevel = () => sidebarBevel();
+  const winGlass = () => !!props.inWindow && platform.os === "macos" && Number.parseInt(platform.version, 10) >= 26 && (props.windowFocused?.() ?? true);
+
   return (
-    <View style={{ flex: 1, flexDirection: "row" }}>
-      <View testID="settings-nav" role="tablist" style={{ width: 232, gap: 10, paddingHorizontal: 10, paddingTop: 14, paddingBottom: 16, borderRightWidth: 0.5, borderRightColor: surfaceEdge() }}>
-        <SearchField
-          testID="settings-search"
-          value={query()}
-          onChange={query.set}
-          onSubmit={() => { const first = SETTINGS_TABS().find((t) => found().has(t[0])); if (first) tab.set(first[0]); }}
-          onClear={() => query.set("")}
-          placeholder={L("Search settings", "搜索设置")}
-          clearLabel={L("Clear search", "清除搜索")}
-        />
-        {/* Under the search field, with no hairline between them: the tabs fade out under it. */}
-        <Scroll style={{ flex: 1, maskImage: fadeTop() }}>
-          <View style={{ gap: 14, paddingTop: EDGE_FADE }}>
+    <View testID="settings-window" style={{ flex: 1, flexDirection: "row", backgroundColor: winGlass() ? "transparent" : colors.background }}>
+      {/* Nex-style 214pt Settings sidebar: zero outer horizontal padding so the Scroll's scrollbar sits flush at the trailing edge */}
+      <View
+        testID="settings-nav"
+        role="tablist"
+        style={{
+          width: 214,
+          paddingTop: props.inWindow && platform.os === "macos" ? 0 : 14,
+          borderRightWidth: 1,
+          borderRightColor: bevel().inner,
+          ...(winGlass()
+            ? {
+                glassEffect: "regular" as const,
+                glassTintColor: isDark() ? "rgba(13, 16, 21, 0.58)" : "rgba(246, 247, 249, 0.28)",
+                backgroundColor: isDark() ? "rgba(13, 16, 21, 0.62)" : "rgba(246, 247, 249, 0.68)",
+              }
+            : { backgroundColor: colors.sidebar }),
+        }}
+      >
+        <If when={props.inWindow && platform.os === "macos"}>
+          <View desktop={{ windowDrag: true }} style={{ height: 52, flexShrink: 0 }} />
+        </If>
+        <If when={!props.inWindow}>
+          <Text style={{ paddingHorizontal: 18, paddingBottom: 8, fontSize: 12, fontWeight: "600", color: colors.muted }}>{L("Team settings", "团队设置")}</Text>
+        </If>
+        <View style={{ paddingHorizontal: 12, paddingBottom: 8 }}>
+          <SearchField
+            pill
+            testID="settings-search"
+            value={query()}
+            onChange={query.set}
+            onSubmit={() => { const first = SETTINGS_TABS().find((t) => found().has(t[0])); if (first) goTab(first[0]); }}
+            onClear={() => query.set("")}
+            placeholder={L("Search settings", "搜索设置")}
+            clearLabel={L("Clear search", "清除搜索")}
+          />
+        </View>
+        <Scroll fadingEdgeLength={LIST_FADE} style={{ flex: 1 }}>
+          <View style={{ gap: 12, paddingHorizontal: 12, paddingTop: 4, paddingBottom: 8 }}>
             <If when={found().has("account")}>
               <View
                 role="tab"
                 testID="settings-tab-account"
                 accessibilityLabel={`${SETTINGS_TABS().find((t) => t[0] === "account")![1]}，${connLabel(props.hub.conn())}`}
                 accessibilityState={{ selected: on("account") }}
-                onPress={() => tab.set("account")}
-                hoverStyle={on("account") ? undefined : hovered()}
-                style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 8, paddingVertical: 8, borderRadius: corner.item + 2, borderCurve: "continuous", backgroundColor: on("account") ? alpha(colors.text, fill.selected) : undefined }}
+                onPress={() => goTab("account")}
+                hoverStyle={on("account") ? undefined : { backgroundColor: colors.glassHover }}
+                style={{ flexDirection: "row", alignItems: "center", gap: 9, paddingHorizontal: 6, paddingVertical: 7, borderRadius: 10, borderCurve: "continuous", cursor: "default", ...(on("account") ? selectedGlass() : {}) }}
               >
-                <Mark size={34} />
+                <Mark size={30} />
                 <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-                  <Text testID="settings-host" style={{ fontSize: 14, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{hostText(props.hub.cfg.url)}</Text>
+                  <Text testID="settings-host" style={{ fontSize: 13, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{hostText(props.hub.cfg.url)}</Text>
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
                     <Indicator status={connStatus(props.hub.conn())} />
-                    <Text testID="settings-conn" style={{ fontSize: 12, color: colors.muted, numberOfLines: 1 }}>{connLabel(props.hub.conn())}</Text>
+                    <Text testID="settings-conn" style={{ fontSize: 11.5, color: colors.muted, numberOfLines: 1 }}>{connLabel(props.hub.conn())}</Text>
                   </View>
                 </View>
               </View>
@@ -4342,12 +4524,12 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
                         testID={`settings-tab-${k()}`}
                         accessibilityLabel={SETTINGS_TABS().find((t) => t[0] === k())![1]}
                         accessibilityState={{ selected: on(k()) }}
-                        onPress={() => tab.set(k())}
-                        hoverStyle={on(k()) ? undefined : hovered()}
-                        style={{ flexDirection: "row", alignItems: "center", gap: 10, height: 34, paddingHorizontal: 8, borderRadius: corner.item + 2, borderCurve: "continuous", backgroundColor: on(k()) ? alpha(colors.text, fill.selected) : undefined }}
+                        onPress={() => goTab(k())}
+                        hoverStyle={on(k()) ? undefined : { backgroundColor: colors.glassHover }}
+                        style={{ flexDirection: "row", alignItems: "center", gap: 9, height: 32, paddingHorizontal: 6, borderRadius: 8, borderCurve: "continuous", cursor: "default", ...(on(k()) ? selectedGlass() : {}) }}
                       >
                         <SettingsTile icon={SETTINGS_TABS().find((t) => t[0] === k())![2]} color={TAB_TILE[k()]} />
-                        <Text style={{ fontSize: 13.5, fontWeight: on(k()) ? "600" : "400", color: colors.text, numberOfLines: 1 }}>{SETTINGS_TABS().find((t) => t[0] === k())![1]}</Text>
+                        <Text style={{ fontSize: 13, fontWeight: on(k()) ? "500" : "400", color: colors.text, numberOfLines: 1 }}>{SETTINGS_TABS().find((t) => t[0] === k())![1]}</Text>
                       </View>
                     )}
                   </Each>
@@ -4355,199 +4537,286 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
               )}
             </Each>
             <If when={found().size === 0}>
-              <Text testID="settings-search-empty" style={{ paddingHorizontal: 8, fontSize: 13, color: colors.faint }}>{L("No settings match", "没有匹配的设置")}</Text>
+              <Text testID="settings-search-empty" style={{ paddingHorizontal: 8, fontSize: 12.5, color: colors.faint }}>{L("No settings match", "没有匹配的设置")}</Text>
             </If>
           </View>
         </Scroll>
       </View>
-    <Scroll style={{ flex: 1 }}>
-      <View style={{ width: "100%", maxWidth: 720, alignSelf: "center", gap: 28, paddingHorizontal: props.wide ? 36 : 16, paddingTop: props.wide ? 28 : 18, paddingBottom: 48 }}>
-        <If when={error()}>
-          <Text testID="settings-note" style={{ alignSelf: "flex-end", fontSize: 13.5, color: error() ? colors.danger : colors.up }}>{error()}</Text>
-        </If>
-        <If when={on("notify")}>
-          <NotifySettings push={props.push} view={view()} save={save} wide={props.wide} />
-        </If>
-        <If when={on("members") || on("routines") || on("parallel")}>
-        <If when={eff()} else={<Text style={{ fontSize: 14, color: colors.faint }}>{error() ? "" : L("Loading…", "读取中…")}</Text>}>
-          {(e) => (
-            <View style={{ gap: 28 }}>
-              <If when={on("members")}>
-              <Group title={L("Members", "成员")} hint={L("Each role on the team. The model decides who does the work; autonomy decides how big a decision needs your input first.", "团队里的每个角色。模型决定由谁来干活，自主程度决定多大的事要先问你。")}>
-                <Each of={e().agents} key={(a) => a.id}>
-                  {(a, i) => (
-                    <SettingsItem testID={`member-${a().id}`} first={i() === 0} style={{ flexDirection: props.wide ? "row" : "column", alignItems: props.wide ? "center" : "stretch" }}>
-                      <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 12 }}>
-                        <Avatar from={a().id} />
-                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                          <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
-                            <Text style={{ fontSize: 14.5, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{displayName(a().id)}</Text>
-                            <If when={displayName(a().id) !== a().id}>
-                              <Text style={{ fontFamily: MONO, fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>{a().id}</Text>
+
+      {/* Right detail canvas: Nex two-line bevel + 52pt title bar with NavPill + 600pt centered grouped cards */}
+      <View style={{ flex: 1, minWidth: 0, backgroundColor: colors.background, borderLeftWidth: 1, borderLeftColor: bevel().outer }}>
+        <View
+          desktop={props.inWindow ? { windowDrag: true } : undefined}
+          style={{
+            height: 52,
+            justifyContent: "center",
+            borderBottomWidth: 0.5,
+            borderBottomColor: colors.line,
+          }}
+        >
+          <View
+            style={{
+              width: "100%",
+              maxWidth: 620,
+              alignSelf: "center",
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 12,
+              paddingLeft: props.wide ? 28 : 16,
+              paddingRight: props.inWindow && platform.os === "windows" ? 136 : (props.wide ? 28 : 16),
+            }}
+          >
+            <SettingsNavPill
+              canBack={hist().length > 0 || cmdEditing()}
+              canForward={fwd().length > 0}
+              backLabel={L("Back", "后退")}
+              forwardLabel={L("Forward", "前进")}
+              onBack={goBack}
+              onForward={goFwd}
+            />
+            <Text role="header" testID="settings-page-title" style={{ flex: 1, fontSize: 15, fontWeight: "700", color: colors.text, numberOfLines: 1 }}>
+              {activeTitle()}
+            </Text>
+            <If when={!props.inWindow && props.onClose}>
+              <CloseButton
+                testID="settings-done"
+                label={L("Back to Channel", "返回主会话")}
+                shortcut="Esc"
+                onPress={() => props.onClose?.()}
+              />
+            </If>
+          </View>
+        </View>
+
+        <Scroll ref={(r) => { detailScroll = r; }} fadingEdgeLength={LIST_FADE} style={{ flex: 1 }}>
+          <View style={{ width: "100%", maxWidth: 620, alignSelf: "center", gap: 22, paddingHorizontal: props.wide ? 28 : 16, paddingTop: 20, paddingBottom: 76 /* clears a toast */ }}>
+            <If when={error()}>
+              <Text testID="settings-note" style={{ alignSelf: "flex-end", fontSize: 12.5, color: error() ? colors.danger : colors.up }}>{error()}</Text>
+            </If>
+            <If when={on("notify")}>
+              <NotifySettings push={props.push} view={view()} save={save} wide={props.wide} />
+            </If>
+            <If when={on("members") || on("routines") || on("parallel")}>
+            <If when={eff()} else={<Text style={{ fontSize: 13, color: colors.faint }}>{error() ? "" : L("Loading…", "读取中…")}</Text>}>
+              {(e) => (
+                <View style={{ gap: 22 }}>
+                  <If when={on("members")}>
+                  <Group title={L("Members", "团队成员")} hint={L("Each role on the team. The model decides who does the work; autonomy decides how big a decision needs your input first.", "团队里的每个角色。模型决定由谁来干活，自主程度决定多大的事要先问你。")}>
+                    <Each of={e().agents} key={(a) => a.id}>
+                      {(a, i) => (
+                        <SettingsItem testID={`member-${a().id}`} first={i() === 0} style={{ flexDirection: props.wide ? "row" : "column", alignItems: props.wide ? "center" : "stretch", minHeight: 52 }}>
+                          <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 10 }}>
+                            <Avatar from={a().id} small />
+                            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                              <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6 }}>
+                                <Text style={{ fontSize: 13, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{displayName(a().id)}</Text>
+                                <If when={displayName(a().id) !== a().id}>
+                                  <Text style={{ fontFamily: MONO, fontSize: 11.5, color: colors.faint, numberOfLines: 1 }}>{a().id}</Text>
+                                </If>
+                              </View>
+                              <If when={a().about}>
+                                <Text testID={`member-about-${a().id}`} style={{ fontSize: 11.5, lineHeight: 16, color: colors.muted, numberOfLines: 2 }}>{a().about}</Text>
+                              </If>
+                            </View>
+                          </View>
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingLeft: props.wide ? 0 : 42 }}>
+                            <Dropdown
+                              testID={`cli-${a().id}`}
+                              label={L("Model", "模型")}
+                              value={cliLabel(a().clis)}
+                              options={view()!.options.clis.map((c) => ({ id: cliKey(c), label: cliLabel(c), detail: cliDetail(c), testID: `cli-${a().id}-${cliKey(c)}` }))}
+                              selected={cliKey(a().clis)}
+                              onPick={(k) => { const c = view()!.options.clis.find((x) => cliKey(x) === k); if (c) save(patches.clis(a().id, c)); }}
+                            />
+                            <Dropdown
+                              testID={`autonomy-${a().id}`}
+                              label={L("Autonomy", "自主程度")}
+                              value={autonomyLabel(a().autonomy)}
+                              options={view()!.options.autonomy.map((l) => ({ id: l, label: autonomyLabel(l), detail: AUTONOMY_DETAIL()[l], testID: `autonomy-${a().id}-${l}` }))}
+                              selected={a().autonomy}
+                              onPick={(l) => save(patches.autonomy(a().id, l))}
+                            />
+                          </View>
+                        </SettingsItem>
+                      )}
+                    </Each>
+                  </Group>
+                  </If>
+
+                  <If when={on("routines")}>
+                  <Group title={L("Routines", "例行任务")} hint={L("Rules that create tasks on a schedule: on/off and when they run.", "定时生成任务的规则：开关和运行频率。")}>
+                    <Each of={e().routines} key={(r) => r.name}>
+                      {(r, i) => (
+                        <SettingsItem first={i() === 0} style={{ flexDirection: "row", alignItems: "center", minHeight: 48 }}>
+                          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                            <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6 }}>
+                              <Text style={{ fontSize: 13, fontWeight: "500", color: r().enabled ? colors.text : colors.faint, numberOfLines: 1 }}>{r().name}</Text>
+                              <If when={r().agent}>
+                                <Text style={{ fontSize: 11.5, color: colors.faint, numberOfLines: 1 }}>{e().agents.find((a) => a.id === r().agent)?.title ?? r().agent}</Text>
+                              </If>
+                            </View>
+                            <If when={r().desc}>
+                              <Text testID={`routine-desc-${r().name}`} style={{ fontSize: 11.5, lineHeight: 16, color: colors.muted, numberOfLines: 2 }}>{r().desc}</Text>
                             </If>
                           </View>
-                          <If when={a().about}>
-                            <Text testID={`member-about-${a().id}`} style={{ fontSize: 12.5, lineHeight: 18, color: colors.muted, numberOfLines: 2 }}>{a().about}</Text>
-                          </If>
-                        </View>
-                      </View>
-                      <View style={{ flexDirection: "row", gap: 8, paddingLeft: props.wide ? 0 : 52 }}>
-                        <Dropdown
-                          testID={`cli-${a().id}`}
-                          label={L("Model", "模型")}
-                          value={cliLabel(a().clis)}
-                          options={view()!.options.clis.map((c) => ({ id: cliKey(c), label: cliLabel(c), detail: cliDetail(c), testID: `cli-${a().id}-${cliKey(c)}` }))}
-                          selected={cliKey(a().clis)}
-                          onPick={(k) => { const c = view()!.options.clis.find((x) => cliKey(x) === k); if (c) save(patches.clis(a().id, c)); }}
-                        />
-                        <Dropdown
-                          testID={`autonomy-${a().id}`}
-                          label={L("Autonomy", "自主程度")}
-                          value={autonomyLabel(a().autonomy)}
-                          options={view()!.options.autonomy.map((l) => ({ id: l, label: autonomyLabel(l), detail: AUTONOMY_DETAIL()[l], testID: `autonomy-${a().id}-${l}` }))}
-                          selected={a().autonomy}
-                          onPick={(l) => save(patches.autonomy(a().id, l))}
-                        />
-                      </View>
-                    </SettingsItem>
-                  )}
-                </Each>
-              </Group>
-              </If>
+                          <Dropdown
+                            testID={`every-${r().name}`}
+                            label={L("Runs", "运行")}
+                            value={everyLabel(r().every)}
+                            options={intervalsWith(r().every).map((iv) => ({ id: iv, label: everyLabel(iv), testID: `every-${r().name}-${iv}` }))}
+                            selected={r().every}
+                            onPick={(iv) => save(patches.routine(r().name, { every: iv }))}
+                          />
+                          <Switch
+                            testID={`routine-${r().name}`}
+                            label={r().name}
+                            checked={r().enabled}
+                            onChange={(on) => save(patches.routine(r().name, { enabled: on }))}
+                          />
+                        </SettingsItem>
+                      )}
+                    </Each>
+                  </Group>
+                  </If>
 
-              <If when={on("routines")}>
-              <Group title={L("Routines", "例行任务")} hint={L("Rules that create tasks on a schedule: on/off and when they run", "定时生成任务的规则：开关和运行时间")}>
-                <Each of={e().routines} key={(r) => r.name}>
-                  {(r, i) => (
-                    <SettingsItem first={i() === 0} style={{ flexDirection: "row", alignItems: "center" }}>
-                      <View style={{ flex: 1, gap: 3 }}>
-                        <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
-                          <Text style={{ fontSize: 14.5, fontWeight: "500", color: r().enabled ? colors.text : colors.faint }}>{r().name}</Text>
-                          <If when={r().agent}>
-                            <Text style={{ fontSize: 12.5, color: colors.faint }}>{e().agents.find((a) => a.id === r().agent)?.title ?? r().agent}</Text>
-                          </If>
+                  <If when={on("parallel")}>
+                  <Group title={L("Concurrency", "任务并发")}>
+                    <SettingsRow
+                      first
+                      label={L("Tasks each machine runs at once", "每台机器同时运行的任务数")}
+                      control={<ParallelInput value={e().max_parallel ?? 2} onChange={(value) => save(patches.maxParallel(value))} />}
+                    />
+                  </Group>
+                  <If when={(e().hosts ?? []).length > 0}>
+                  <Group title={L("Machine tags", "机器标签")} hint={TAGS_HINT()}>
+                    <HostTagRows hosts={e().hosts ?? []} settings={props.settings} />
+                  </Group>
+                  <Group title={L("Machine priority", "机器优先级")} hint={PRIORITY_HINT()}>
+                    <HostPriorityRows hosts={e().hosts ?? []} settings={props.settings} row={(host, i, input, primary) => (
+                      <SettingsItem first={i === 0} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                        <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8 }}>
+                          <Text style={{ flexShrink: 1, fontSize: 13, color: colors.text, numberOfLines: 1 }}>{host}</Text>
+                          <If when={primary}><PrimaryBadge host={host} /></If>
                         </View>
-                        <If when={r().desc}>
-                          <Text testID={`routine-desc-${r().name}`} style={{ fontSize: 12.5, lineHeight: 18, color: colors.muted }}>{r().desc}</Text>
-                        </If>
-                      </View>
-                      <Dropdown
-                        testID={`every-${r().name}`}
-                        label={L("Runs", "运行")}
-                        value={everyLabel(r().every)}
-                        options={intervalsWith(r().every).map((iv) => ({ id: iv, label: everyLabel(iv), testID: `every-${r().name}-${iv}` }))}
-                        selected={r().every}
-                        onPick={(iv) => save(patches.routine(r().name, { every: iv }))}
-                      />
-                      <Switch
-                        testID={`routine-${r().name}`}
-                        label={r().name}
-                        checked={r().enabled}
-                        onChange={(on) => save(patches.routine(r().name, { enabled: on }))}
-                      />
-                    </SettingsItem>
-                  )}
-                </Each>
-              </Group>
-              </If>
-
-              <If when={on("parallel")}>
-              <Group title={L("Parallelism", "并行")}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 14, paddingVertical: 11 }}>
-                  <Text style={{ flex: 1, fontSize: 14.5, color: colors.text }}>{L("Tasks each machine runs at once", "每台机器同时运行的任务数")}</Text>
-                  <ParallelInput value={e().max_parallel ?? 2} onChange={(value) => save(patches.maxParallel(value))} />
+                        {input}
+                      </SettingsItem>
+                    )} />
+                  </Group>
+                  </If>
+                  </If>
                 </View>
-              </Group>
-              <If when={(e().hosts ?? []).length > 0}>
-              <Group title={L("Machine tags", "机器标签")} hint={TAGS_HINT()}>
-                <HostTagRows hosts={e().hosts ?? []} save={save} />
-              </Group>
-              <Group title={L("Machine priority", "机器优先级")} hint={PRIORITY_HINT()}>
-                <HostPriorityRows hosts={e().hosts ?? []} save={save} row={(host, _i, input, primary) => (
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 14, paddingVertical: 11 }}>
-                    <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8 }}>
-                      <Text style={{ flexShrink: 1, fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{host}</Text>
-                      <If when={primary}><PrimaryBadge host={host} /></If>
-                    </View>
-                    {input}
-                  </View>
-                )} />
-              </Group>
+              )}
+            </If>
+            </If>
+            <If when={on("commands")}>
+              <If
+                when={cmdEditing()}
+                else={
+                  <Group title={L("Commands", "常用指令")} hint={L("Type / in the message box to use one. Built-in commands perform an action; ones you add send a message to the team.", "在输入框里输入 / 选用。内置指令执行操作，你添加的指令把一段话发给团队。")}>
+                    <CommandRows settings={props.settings} inlineEditor />
+                  </Group>
+                }
+              >
+                <CommandEditorPage settings={props.settings} />
               </If>
-              </If>
-            </View>
-          )}
-        </If>
-        </If>
-        <If when={on("commands")}>
-        <Group title={L("Commands", "常用指令")} hint={L("Type / in the message box to use one. Built-in commands perform an action; ones you add send a message to the team.", "在输入框里输入 / 选用。内置指令执行操作，你添加的指令把一段话发给团队。")}>
-          <CommandRows settings={props.settings} />
-        </Group>
-        </If>
-        <If when={on("mcp")}>
-        <Group title={L("MCP servers", "MCP 服务")} hint={MCP_HINT()}>
-          <McpRows settings={props.settings} />
-        </Group>
-        </If>
-        <If when={on("claude")}>
-        <Group title={L("AI accounts", "AI 账号")} hint={ACCOUNTS_HINT()}>
-          <AccountRows settings={props.settings} />
-        </Group>
-        </If>
-        <If when={on("slack")}>
-          <SlackSettings hub={props.hub} settings={props.settings} Wrap={Group} />
-        </If>
-        <If when={on("discord")}>
-          <DiscordSettings settings={props.settings} Wrap={Group} />
-        </If>
-        <If when={on("mcp")}>
-        <Group title={L("Keys", "密钥")} hint={SECRETS_HINT()}>
-          <SecretRows settings={props.settings} />
-        </Group>
-        </If>
-        <If when={on("storage")}>
-        <Group title={L("Image retention", "图片保留")} hint={MEDIA_HINT()}>
-          <MediaDaysChoices settings={props.settings} />
-        </Group>
-        </If>
-        <If when={on("version")}>
-        <Group title={L("Version", "版本")} hint={L("The code each machine runs. Updating makes every machine pull the latest code, and the primary also redeploys the server.", "每台机器运行的代码。更新会让所有机器拉取最新代码，主控机同时重新发布线上。")}>
-          <VersionRows hub={props.hub} onMachine={props.onMachine} />
-        </Group>
-        </If>
-        <If when={on("rules")}>
-        <Group title={L("Memory", "记忆")} hint={L("The rules the team works by, your preferences, member profiles and past decisions. Read-only.", "团队做事依据的规则、你的偏好、成员档案和决策先例。只读。")}>
-          <SetRow first label={L("View rules & memory", "查看规则与记忆")} chevron onPress={props.onRules} testID="settings-rules" />
-        </Group>
-        </If>
-        <If when={on("account")}>
-        <Group title={L("Language", "语言")}>
-          <LangChoices />
-        </Group>
-        <Group title={L("Account", "账号与连接")} hint={L("You stay signed in on this device and reconnect automatically next time.", "登录状态保存在这台设备上，下次打开自动连接。")}>
-          <View style={{ flexDirection: props.wide ? "row" : "column", alignItems: props.wide ? "center" : "stretch", gap: 10, paddingHorizontal: 14, paddingVertical: 11 }}>
-            <View style={{ flex: props.wide ? 1 : undefined, flexDirection: "row", alignItems: "center", gap: 8 }}>
-              <Indicator status={props.hub.conn() === "live" ? "online" : props.hub.conn() === "unauthorized" || props.hub.conn() === "blocked" ? "error" : "waiting"} />
-              <Text testID="account-url" style={{ flex: 1, fontSize: 14, color: colors.text, numberOfLines: 1 }}>{hostText(props.hub.cfg.url)}</Text>
-            </View>
-            <View style={{ flexDirection: "row", gap: 8 }}>
-              <Button label={demoLabel(props.hub.cfg)} variant="outline" onPress={() => void toggleDemo(props.hub.cfg)} testID="switch-demo" />
-              <Button label={L("Sign out", "退出登录")} variant="danger" onPress={props.onDisconnect} testID="logout" />
-            </View>
+            </If>
+            <If when={on("mcp")}>
+            <Group title={L("MCP servers", "MCP 服务")} hint={MCP_HINT()}>
+              <McpRows settings={props.settings} />
+            </Group>
+            </If>
+            <If when={on("claude")}>
+            <Group title={L("AI accounts", "AI 账号")} hint={ACCOUNTS_HINT()}>
+              <AccountRows settings={props.settings} />
+            </Group>
+            </If>
+            <If when={on("slack")}>
+              <SlackSettings hub={props.hub} settings={props.settings} Wrap={Group} />
+            </If>
+            <If when={on("discord")}>
+              <DiscordSettings settings={props.settings} Wrap={Group} />
+            </If>
+            <If when={on("github")}>
+              <GithubSettings hub={props.hub} settings={props.settings} Wrap={Group} />
+            </If>
+            <If when={on("mcp")}>
+            <Group title={L("Keys", "密钥")} hint={SECRETS_HINT()}>
+              <SecretRows settings={props.settings} />
+            </Group>
+            </If>
+            <If when={on("storage")}>
+            <Group title={L("Image retention", "图片保留")} hint={MEDIA_HINT()}>
+              <SettingsRow
+                first
+                label={L("Keep uploaded images for", "保留聊天截图与图片")}
+                control={
+                  <Segmented<string>
+                    accessibilityLabel={L("Image retention", "图片保留")}
+                    value={view() ? String(mediaDaysOf(view())) : "30"}
+                    onChange={(id) => save(patches.mediaDays(Number(id)))}
+                    options={MEDIA_DAYS.map((d) => ({ value: String(d), label: L(`${d} days`, `${d} 天`), testID: `media-days-${d}` }))}
+                  />
+                }
+              />
+            </Group>
+            </If>
+            <If when={on("version")}>
+            <Group title={L("Version", "版本")} hint={L("The code each machine runs. Updating makes every machine pull the latest code, and the primary also redeploys the server.", "每台机器运行的代码。更新会让所有机器拉取最新代码，主控机同时重新发布线上。")}>
+              <VersionRows hub={props.hub} onMachine={props.onMachine} />
+            </Group>
+            </If>
+            <If when={on("rules")}>
+            <Group title={L("Memory", "规则与记忆")} hint={L("The rules the team works by, your preferences, member profiles and past decisions. Read-only.", "团队做事依据的规则、你的偏好、成员档案和决策先例。只读。")}>
+              <SettingsRow
+                first
+                label={L("View rules & memory", "查看规则与记忆")}
+                onPress={props.onRules}
+                testID="settings-rules"
+                control={<Icon name="chevron" size={14} tint={colors.faint} />}
+              />
+            </Group>
+            </If>
+            <If when={on("account")}>
+            <Group title={L("Language", "界面语言")}>
+              <SettingsRow
+                first
+                label={L("Language", "显示语言")}
+                control={
+                  <Segmented<string>
+                    accessibilityLabel={L("Language", "语言")}
+                    value={lang()}
+                    onChange={pickLang}
+                    options={LANGS.map((l) => ({ value: l.id, label: l.label, testID: `lang-${l.id}` }))}
+                  />
+                }
+              />
+            </Group>
+            <Group title={L("Account", "账号与连接")} hint={L("You stay signed in on this device and reconnect automatically next time.", "登录状态保存在这台设备上，下次打开自动连接。")}>
+              <SettingsItem first style={{ flexDirection: props.wide ? "row" : "column", alignItems: props.wide ? "center" : "stretch", gap: 10 }}>
+                <View style={{ flex: props.wide ? 1 : undefined, flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <Indicator status={props.hub.conn() === "live" ? "online" : props.hub.conn() === "unauthorized" || props.hub.conn() === "blocked" ? "error" : "waiting"} />
+                  <Text testID="account-url" style={{ flex: 1, fontSize: 13, color: colors.text, numberOfLines: 1 }}>{hostText(props.hub.cfg.url)}</Text>
+                </View>
+                <View style={{ flexDirection: "row", gap: 6 }}>
+                  <Button size="sm" pill label={demoLabel(props.hub.cfg)} variant="secondary" onPress={() => void toggleDemo(props.hub.cfg, { keepSettingsTab: "account", onNeedLogin: props.onDisconnect })} testID="switch-demo" />
+                  <Button size="sm" pill label={L("Sign out", "退出登录")} variant="danger" onPress={props.onDisconnect} testID="logout" />
+                </View>
+              </SettingsItem>
+            </Group>
+            <Group title={L("IP allow-list", "IP 白名单")} hint={ALLOW_HINT()}>
+              <AllowIpRows hub={props.hub} settings={props.settings} />
+            </Group>
+            <Group title={L("Privacy", "隐私保护")} hint={L("Server addresses, emails and IPs show as **** while this is off, so screenshots and screen sharing stay safe.", "关闭时，服务器地址、邮箱和 IP 都显示为 ****，截图或共享屏幕时不会泄露。")}>
+              <SettingsRow
+                first
+                label={L("Show addresses and emails", "显示地址和邮箱")}
+                control={<PrivateSwitch />}
+              />
+            </Group>
+            </If>
           </View>
-        </Group>
-        <Group title={L("IP allow-list", "IP 白名单")} hint={ALLOW_HINT()}>
-          <AllowIpRows hub={props.hub} />
-        </Group>
-        <Group title={L("Privacy", "隐私")} hint={L("Server addresses, emails and IPs show as **** while this is off, so screenshots and screen sharing stay safe.", "关闭时，服务器地址、邮箱和 IP 都显示为 ****，截图或共享屏幕时不会泄露。")}>
-          <SettingsItem first style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-            <Text style={{ flex: 1, fontSize: 14.5, color: colors.text }}>{L("Show addresses and emails", "显示地址和邮箱")}</Text>
-            <PrivateSwitch />
-          </SettingsItem>
-        </Group>
-        </If>
+        </Scroll>
       </View>
-    </Scroll>
     </View>
   );
 }
@@ -4587,10 +4856,10 @@ function Section(props: { title?: string; hint?: string; testID?: string; glass?
       <If when={props.title}>
         <Text style={{ paddingHorizontal: 32, fontSize: 13, fontWeight: "500", color: colors.muted }}>{props.title}</Text>
       </If>
-      {/* iOS draws a grouped card with no edge, as the system's Settings; elsewhere a hairline, as the composer's. */}
+      {/* Phones draw a grouped card with no edge, as the system's Settings; elsewhere a hairline, as the composer's. */}
       <View style={{ marginHorizontal: 16, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden",
         ...(props.glass ? { backgroundColor: alpha(colors.text, fill.rest) }
-          : platform.os === "ios" ? { backgroundColor: colors.surface }
+          : touch ? { backgroundColor: groupedCard() }
           : { borderWidth: 0.5, borderColor: alpha(colors.text, 0.12), backgroundColor: colors.surface }) }}>{props.children}</View>
       <If when={props.hint}>
         <Text style={{ paddingHorizontal: 32, fontSize: 13, lineHeight: 18, color: colors.faint }}>{props.hint}</Text>
@@ -4643,8 +4912,8 @@ async function updateAllMachines(hub: Hub) {
 
 /** One row per online machine with the commit it runs, then the button that updates them all. */
 /** The commands typed after "/" in the composer: the built-ins, the saved ones (deletable), and a form to add one. */
-function CommandRows(props: { settings: Settings }) {
-  const { view, save } = props.settings;
+function CommandRows(props: { settings: Settings; inlineEditor?: boolean }) {
+  const { view } = props.settings;
   const saved = () => savedCommands(view());
   const { name, text, editing, note } = props.settings.commandDraft;
   const open = (c?: Command) => {
@@ -4653,49 +4922,47 @@ function CommandRows(props: { settings: Settings }) {
   };
   return (
     <>
-      <SetRow
+      <SettingsRow
         first
         label={L("/Update all machines", "/更新所有机器")}
-        detail={L("Make every machine pull the latest code and restart", "让所有机器拉取最新代码并重启")}
+        description={L("Make every machine pull the latest code and restart", "让所有机器拉取最新代码并重启")}
         testID="command-row-builtin"
-        trailing={<Badge label={L("Built-in", "内置")} />}
+        control={<Badge label={L("Built-in", "内置")} size="sm" pill />}
       />
       <Each of={saved()} key={(c) => c.name}>
         {(c) => (
-          <View
-            role="button"
+          <SettingsRow
             testID={`command-row-${c().name}`}
-            accessibilityLabel={L(`Edit command ${c().name}`, `编辑指令 ${c().name}`)}
+            label={`/${c().name}`}
+            description={c().text}
             onPress={() => open(c())}
-            hoverStyle={hovered()}
-            class="active:bg-raised"
-          >
-            <Separator top />
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingLeft: 16, paddingRight: 14, paddingVertical: 11 }}>
-              <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                <Text style={{ fontSize: 15.5, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>/{c().name}</Text>
-                <Text style={{ fontSize: 13.5, lineHeight: 19, color: colors.muted, numberOfLines: 2 }}>{c().text}</Text>
-              </View>
-              <Icon name="chevron" size={14} tint={colors.faint} />
-            </View>
-          </View>
+            control={<Icon name="chevron" size={14} tint={colors.faint} />}
+          />
         )}
       </Each>
-      <SetRow label={L("New command", "新建指令")} tone="accent" leading={<Icon name="plus" size={16} tint={colors.info} />} onPress={() => open()} testID="command-new" />
-      <CommandEditor settings={props.settings} />
+      <SettingsRow
+        label={L("New command", "新建指令")}
+        leading={<Icon name="plus" size={15} tint={colors.info} />}
+        onPress={() => open()}
+        testID="command-new"
+        control={<Icon name="chevron" size={14} tint={colors.faint} />}
+      />
+      <If when={!props.inlineEditor}>
+        <CommandEditor settings={props.settings} />
+      </If>
     </>
   );
 }
 
-/** New / edit / delete one saved command, in a dialog: a name and the words it sends (several lines welcome). */
-function CommandEditor(props: { settings: Settings }) {
-  const { view, save } = props.settings;
-  const { name, text, editing, note } = props.settings.commandDraft;
+/** Shared command editor logic for both desktop sub-page (`CommandEditorPage`) and mobile dialog (`CommandEditor`). */
+function useCommandEditor(settings: Settings) {
+  const { view, save } = settings;
+  const { name, text, editing, note } = settings.commandDraft;
   const isNew = () => editing() === "";
   const close = () => editing.set(undefined);
   const others = () => savedCommands(view()).filter((c) => c.name !== editing());
   const clean = () => name().trim().replace(/^\//, "").replace(/\s+/g, "-");
-  const ok = () => !!clean() && !!text().trim();
+  const ok = () => !!clean() && !!text().trim() && !settings.saving();
   const submit = async () => {
     const n = clean(), t = text().trim();
     if (!n) return note.set(L("Give the command a name", "给指令起个名字"));
@@ -4705,52 +4972,117 @@ function CommandEditor(props: { settings: Settings }) {
     const list = savedCommands(view());
     const i = list.findIndex((c) => c.name === editing());
     const next = i < 0 ? [...list, { name: n, text: t }] : list.map((c, j) => (j === i ? { name: n, text: t } : c));
-    close();
-    await save({ commands: next });
+    const was = editing(), saved = await save({ commands: next });
+    if (editing() !== was || clean() !== n || text().trim() !== t) return; // closed meanwhile, or another one is open
+    if (saved) close(); else note.set(settings.error());
   };
   const remove = async () => {
     const n = editing();
     close();
     await save({ commands: savedCommands(view()).filter((c) => c.name !== n) });
   };
+  return { name, text, editing, note, isNew, close, clean, ok, submit, remove };
+}
+
+/** Desktop Nex-style Settings sub-page for creating or editing a slash command (navigated via top NavPill). */
+function CommandEditorPage(props: { settings: Settings }) {
+  const ed = useCommandEditor(props.settings);
+  dialogLayer(() => ed.editing() !== undefined, ed.close, true);
+  return (
+    <View testID="command-editor" style={{ gap: 20 }}>
+      <Group
+        title={L("Command name", "指令名称")}
+        hint={ed.clean() ? L(`Type /${ed.clean()} in the message box to run it.`, `在输入框里输入 /${ed.clean()} 即可选用。`) : L("Type / and the name in the message box to run it.", "在输入框里输入 / 加名称即可选用。")}
+      >
+        <SettingsItem first style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <Text style={{ fontSize: 13, fontFamily: MONO, color: colors.faint }}>/</Text>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Input
+              autoComplete="off"
+              autoCorrect={false}
+              testID="command-name"
+              autoFocus={ed.isNew()}
+              value={ed.name()}
+              onChange={({ value }) => { ed.name.set(value); ed.note.set(""); }}
+              placeholder={L("e.g. daily-report", "例如：日报")}
+              class="placeholder:text-faint"
+              style={{ height: 28, fontSize: 13, color: colors.text, backgroundColor: "transparent", borderWidth: 0, paddingHorizontal: 0 }}
+            />
+          </View>
+        </SettingsItem>
+      </Group>
+
+      <Group
+        title={L("Message to the team", "发给团队的话")}
+        hint={L("Supports multiple lines. Sent directly when you pick this command from /.", "支持多行文本；在输入框用 / 触发时会直接发出这段指令。")}
+      >
+        {/* Zero vertical padding on multiline Input so scrolled text reaches right to the container edge cleanly */}
+        <View style={{ paddingHorizontal: 12, paddingVertical: 6 }}>
+          <Input
+            autoComplete="off"
+            testID="command-text"
+            multiline
+            value={ed.text()}
+            onChange={({ value }) => { ed.text.set(value); ed.note.set(""); }}
+            placeholder={L("e.g. Summarize today’s progress on each project as a daily report,\none section per project, conclusion first.", "例如：把今天各项目的进展整理成日报发给我，\n按项目分段，每段先说结论。")}
+            class="placeholder:text-faint"
+            style={{ width: "100%", height: 220, paddingHorizontal: 0, paddingVertical: 0, borderWidth: 0, backgroundColor: "transparent", fontSize: 13, lineHeight: 20, color: colors.text }}
+          />
+        </View>
+      </Group>
+
+      <If when={ed.note()}>
+        <Text testID="command-note" style={{ fontSize: 12.5, color: colors.danger, paddingHorizontal: 4 }}>{ed.note()}</Text>
+      </If>
+
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <If when={!ed.isNew()}>
+          <Button size="sm" pill label={L("Delete", "删除")} variant="danger" onPress={() => void ed.remove()} testID="command-delete" />
+        </If>
+        <View style={{ flex: 1 }} />
+        <Button size="sm" pill label={L("Cancel", "取消")} variant="ghost" onPress={ed.close} testID="command-cancel" />
+        <Button size="sm" pill label={ed.isNew() ? L("Add", "添加") : L("Save", "保存")} variant="primary" disabled={!ed.ok()} onPress={() => void ed.submit()} testID="command-save" />
+      </View>
+    </View>
+  );
+}
+
+/** New / edit / delete one saved command, in a dialog on mobile. */
+function CommandEditor(props: { settings: Settings }) {
+  const ed = useCommandEditor(props.settings);
   return (
     <FormDialog
       testID="command-editor"
-      open={editing() !== undefined}
-      onClose={close}
+      open={ed.editing() !== undefined}
+      onClose={ed.close}
       width={540}
-      title={isNew() ? L("New command", "新建指令") : L("Edit command", "编辑指令")}
-      subtitle={isNew() ? L("A message you send often, one / away in the message box.", "常发的一段话，在输入框里输入 / 即可选用。") : `/${editing()}`}
-      footer={
-        <>
-          <If when={!isNew()}>
-            <Button label={L("Delete", "删除")} variant="ghost" tone="danger" onPress={() => void remove()} testID="command-delete" />
-          </If>
-          <View style={{ flex: 1 }} />
-          <Button label={L("Cancel", "取消")} variant="ghost" onPress={close} testID="command-cancel" />
-          <Button label={isNew() ? L("Add", "添加") : L("Save", "保存")} variant="primary" disabled={!ok()} onPress={() => void submit()} testID="command-save" />
-        </>
+      title={ed.isNew() ? L("New command", "新建指令") : L("Edit command", "编辑指令")}
+      subtitle={ed.isNew() ? L("A message you send often, one / away in the message box.", "常发的一段话，在输入框里输入 / 即可选用。") : `/${ed.editing()}`}
+      aside={
+        <If when={!ed.isNew()}>
+          <Button size="sm" pill label={L("Delete", "删除")} variant="ghost" tone="danger" onPress={() => void ed.remove()} testID="command-delete" />
+        </If>
       }
+      small
+      action={{ label: ed.isNew() ? L("Add", "添加") : L("Save", "保存"), disabled: !ed.ok(), onPress: () => void ed.submit(), testID: "command-save" }}
+      note={ed.note()}
     >
-      <Field label={L("Name", "名称")} value={name()} onChange={(v) => { name.set(v); note.set(""); }} placeholder={L("e.g. daily-report", "例如：日报")} testID="command-name" autoFocus={isNew()} hint={clean() ? L(`Type /${clean()} in the message box to use it`, `在输入框里输入 /${clean()} 选用`) : L("Type / and the name in the message box to use it", "在输入框里输入 / 加名称选用")} />
+      <Field label={L("Name", "名称")} value={ed.name()} onChange={(v) => { ed.name.set(v); ed.note.set(""); }} placeholder={L("e.g. daily-report", "例如：日报")} testID="command-name" autoFocus={ed.isNew()} hint={ed.clean() ? L(`Type /${ed.clean()} in the message box to use it`, `在输入框里输入 /${ed.clean()} 选用`) : L("Type / and the name in the message box to use it", "在输入框里输入 / 加名称选用")} />
       <View style={{ gap: 6 }}>
         <FieldLabel label={L("Message to the team", "发给团队的话")} />
-        <Input
-          autoComplete="off"
-          testID="command-text"
-          multiline
-          value={text()}
-          onChange={({ value }) => { text.set(value); note.set(""); }}
-          placeholder={L("e.g. Summarize today’s progress on each project as a daily report,\none section per project, conclusion first.", "例如：把今天各项目的进展整理成日报发给我，\n按项目分段，每段先说结论。")}
-          class="placeholder:text-faint"
-          hoverStyle={fieldHover()}
-          focusStyle={fieldFocus()}
-          style={{ ...fieldLook(), height: 140, paddingVertical: 9, fontSize: controlFont, lineHeight: 22 }}
-        />
+        <View style={{ ...fieldLook(), paddingHorizontal: 10, paddingVertical: 4, overflow: "hidden" }}>
+          <Input
+            autoComplete="off"
+            testID="command-text"
+            multiline
+            value={ed.text()}
+            onChange={({ value }) => { ed.text.set(value); ed.note.set(""); }}
+            placeholder={L("e.g. Summarize today’s progress on each project as a daily report,\none section per project, conclusion first.", "例如：把今天各项目的进展整理成日报发给我，\n按项目分段，每段先说结论。")}
+            class="placeholder:text-faint"
+            style={{ width: "100%", height: 150, paddingHorizontal: 0, paddingVertical: 0, borderWidth: 0, backgroundColor: "transparent", fontSize: controlFont, lineHeight: 21, color: colors.text }}
+          />
+        </View>
       </View>
-      <If when={note()}>
-        <Text testID="command-note" style={{ fontSize: 13, color: colors.danger }}>{note()}</Text>
-      </If>
     </FormDialog>
   );
 }
@@ -4877,7 +5209,7 @@ function AccountRows(props: { settings: Settings }) {
   const cur = () => list().find((r) => r.pref === editing());
   const prioOk = () => !prio().trim() || /^-?\d{1,2}$/.test(prio().trim());
   const clean = () => name().trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "");
-  const ok = () => prioOk() && (editing() ? true : !!clean() && (kind() === "oauth" ? !!token().trim() : !!key().trim()));
+  const ok = () => prioOk() && !st.saving() && (editing() ? true : !!clean() && (kind() === "oauth" ? !!token().trim() : !!key().trim()));
   const reset = () => {
     editing.set(""); name.set(""); kind.set("oauth"); token.set(""); key.set(""); base.set(""); note.set(""); label.set(""); prio.set("");
     enabledDraft.set(true); values.set(null); drafts.set({}); addingHost.set(false);
@@ -4915,17 +5247,27 @@ function AccountRows(props: { settings: Settings }) {
       }
       if (r.kind === "api" && done && base().trim()) { done = await st.putSecret(n.base, base().trim()); if (done) values.update((v) => ({ ...v, [n.base]: base().trim() })); }
       if (r.kind === "api" && done) done = (await tidy(n.key)) && (await tidy(n.base));
-      if (done) { open.set(false); await savePref(r.pref, enabledDraft() === on(r) ? undefined : enabledDraft()); }
+      if (done) done = await savePref(r.pref, enabledDraft() === on(r) ? undefined : enabledDraft());
+      if (done) { if (editing() === r.pref) open.set(false); }
+      else note.set(st.error());
       return;
     }
     const n = clean();
     if (!/^[A-Z]/.test(n)) return note.set(L("Start the name with a letter", "名称需以字母开头"));
     if (list().some((a) => a.prefix === `CLAUDE_ACCOUNT_${n}_`)) return note.set(L(`“${n.toLowerCase()}” already exists`, `已经有「${n.toLowerCase()}」了`));
     const p = `CLAUDE_ACCOUNT_${n}_`;
-    const done = kind() === "oauth" ? await st.putSecret(p + "TOKEN", token().trim())
+    const stored = kind() === "oauth" ? await st.putSecret(p + "TOKEN", token().trim())
       : (await st.putSecret(p + "API_KEY", key().trim())) && (!base().trim() || (await st.putSecret(p + "BASE_URL", base().trim())));
     // a new account starts switched on, even when a deleted one of the same name had been switched off
-    if (done) { await st.save({ claude_accounts: { [n.toLowerCase()]: { enabled: true } } }); if (label().trim() || prio().trim()) await savePref(n.toLowerCase()); open.set(false); reset(); }
+    if (!stored) return note.set(st.error());
+    const pref = n.toLowerCase();
+    const saved = (await st.save({ claude_accounts: { [pref]: { enabled: true } } })) && (!(label().trim() || prio().trim()) || (await savePref(pref)));
+    if (editing() || clean() !== n) return; // closed meanwhile, or another account is open
+    if (saved) { open.set(false); reset(); return; }
+    // the key is stored, so the account exists: the same editor goes on as its editor, with what was typed
+    values.set({});
+    editing.set(pref);
+    note.set(st.error());
   };
   /** Leave one stored value under the plain name and delete the numbered extras Noop 1.2.11 could add: the one in use
    *  (the plain name, else the lowest number) stays, the others go. Without the revealed value nothing is moved. */
@@ -4972,27 +5314,29 @@ function AccountRows(props: { settings: Settings }) {
   return (
     <>
       <Each of={list()} key={(r) => r.pref}>
-        {(r) => (
-          <SettingsItem testID={`account-${r().pref}`} onPress={() => edit(r())} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-              <Text style={{ fontSize: 14.5, color: on(r()) ? colors.text : colors.muted, numberOfLines: 1 }}>{shown(r())}</Text>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
-                <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 1, flexShrink: 1 }}>{[kindText(r()), L(`priority ${prioOf(r())}`, `优先级 ${prioOf(r())}`)].join(" · ")}</Text>
+        {(r, i) => (
+          <SettingsItem first={i() === 0} testID={`account-${r().pref}`} onPress={() => edit(r())} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+            <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+              <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8, minWidth: 0 }}>
+                <Text style={{ fontSize: touch ? 14.5 : 13, fontWeight: "500", color: on(r()) ? colors.text : colors.muted, flexShrink: 1, numberOfLines: 1 }}>{shown(r())}</Text>
                 <If when={peekOf(r())}>
-                  <Text testID={`account-peek-${r().pref}`} style={{ fontFamily: MONO, fontSize: 12, color: colors.faint, numberOfLines: 1, flexShrink: 0, userSelect: "none" }}>{peekOf(r())}</Text>
+                  <Text testID={`account-peek-${r().pref}`} style={{ fontFamily: MONO, fontSize: 11.5, color: colors.faint, flexShrink: 1, numberOfLines: 1, userSelect: "none" }}>{peekOf(r())}</Text>
                 </If>
               </View>
-            </View>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
-              <Each of={statusOf(r())} key={(b) => b.testID}>
-                {(b) => <View testID={`account-status-${r().pref}-${b().testID}`}><Badge label={b().label} variant={b().variant} /></View>}
-              </Each>
+              <Text style={{ fontSize: 11.5, lineHeight: 16, color: colors.muted, numberOfLines: 1 }}>{[kindText(r()), L(`priority ${prioOf(r())}`, `优先级 ${prioOf(r())}`)].join(" · ")}</Text>
+              <If when={statusOf(r()).length > 0}>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, marginTop: 2 }}>
+                  <Each of={statusOf(r())} key={(b) => b.testID}>
+                    {(b) => <View testID={`account-status-${r().pref}-${b().testID}`}><Badge label={b().label} variant={b().variant} /></View>}
+                  </Each>
+                </View>
+              </If>
             </View>
             <Icon name="chevron" size={14} tint={colors.faint} />
           </SettingsItem>
         )}
       </Each>
-      <SetRow label={L("Add account", "添加账号")} tone="accent" leading={<Icon name="plus" size={16} tint={colors.info} />} onPress={() => { reset(); open.set(true); }} testID="account-new" />
+      <SetRow first={!list().length} label={L("Add account", "添加账号")} tone="accent" leading={<Icon name="plus" size={14} tint={colors.info} />} onPress={() => { reset(); open.set(true); }} testID="account-new" />
       <FormDialog
         testID="account-editor"
         scroll
@@ -5000,16 +5344,13 @@ function AccountRows(props: { settings: Settings }) {
         onClose={() => open.set(false)}
         title={editing() ? L("Edit account", "编辑账号") : L("Add account", "添加账号")}
         subtitle={cur() ? kindText(cur()!) : L("Every machine can use it; pick it on a machine's page.", "所有机器都能使用，在机器详情页选择。")}
-        footer={
-          <>
-            <If when={cur()?.keys.length}>
-              <Button label={L("Delete", "删除")} variant="ghost" tone="danger" onPress={() => { const r = cur(); if (r) void remove(r); }} testID="account-delete" />
-            </If>
-            <View style={{ flex: 1 }} />
-            <Button label={L("Cancel", "取消")} variant="ghost" onPress={() => open.set(false)} testID="account-cancel" />
-            <Button label={editing() ? L("Save", "保存") : L("Add", "添加")} variant="primary" disabled={!ok()} onPress={() => void submit()} testID="account-save" />
-          </>
+        aside={
+          <If when={cur()?.keys.length}>
+            <Button label={L("Delete", "删除")} variant="ghost" tone="danger" onPress={() => { const r = cur(); if (r) void remove(r); }} testID="account-delete" />
+          </If>
         }
+        action={{ label: editing() ? L("Save", "保存") : L("Add", "添加"), disabled: !ok(), onPress: () => void submit(), testID: "account-save" }}
+        note={note()}
       >
         <If when={editing()} else={
         <>
@@ -5070,7 +5411,6 @@ function AccountRows(props: { settings: Settings }) {
             <Switch testID="account-enabled" label={L("Use this account", "使用这个账号")} checked={enabledDraft()} onChange={enabledDraft.set} />
           </View>
         </If>
-        <If when={note()}><Text style={{ fontSize: 13, color: colors.danger }}>{note()}</Text></If>
       </FormDialog>
     </>
   );
@@ -5138,9 +5478,9 @@ type AllowView = { entries: { value: string; mine: boolean }[]; on: boolean; ip:
 const ALLOW_ENTRY = /^(\d{1,3}(\.\d{1,3}){3}|[0-9a-f:]*:[0-9a-f:.]*)(\/\d{1,3})?$/i;
 
 /** The Worker's IP allow-list (HUB_ALLOW_IPS): edit the rows, then Save once. */
-function AllowIpRows(props: { hub: Hub }) {
+function AllowIpRows(props: { hub: Hub; settings: Settings }) {
   const view = signal<AllowView | null>(null);
-  const draft = signal<string[] | null>(null); // null: no edits
+  const draft = props.settings.drafts.allowIps;
   const busy = signal(false), note = signal("");
   const adding = signal(false), entry = signal(""), entryNote = signal("");
   let alive = true, polling = false;
@@ -5161,22 +5501,23 @@ function AllowIpRows(props: { hub: Hub }) {
   };
   void load().then(() => { if (view()?.pending) void watch(); });
   const live = () => (view()?.entries ?? []).map((e) => e.value);
-  const list = () => draft() ?? live();
+  const list = () => [...live().filter((v) => !draft().remove.includes(v)), ...draft().add.filter((v) => !live().includes(v))];
   const mine = (v: string) => (view()?.entries ?? []).some((e) => e.value === v && e.mine);
-  const dirty = () => draft() !== null && draft()!.join(",") !== live().join(",");
-  const remove = (v: string) => { draft.set(list().filter((x) => x !== v)); note.set(""); };
+  const dirty = () => list().join(",") !== live().join(",");
+  const clear = () => draft.set({ add: [], remove: [] });
+  const remove = (v: string) => { draft.update((d) => ({ add: d.add.filter((x) => x !== v), remove: live().includes(v) ? [...d.remove, v] : d.remove })); note.set(""); };
   const openAdd = () => { entry.set(view()?.ip && !list().length ? view()!.ip : ""); entryNote.set(""); adding.set(true); };
   const add = () => {
     const v = entry().trim().toLowerCase();
     if (!ALLOW_ENTRY.test(v)) return entryNote.set(L("Enter an IPv4 or IPv6 address, optionally with /prefix", "请输入 IPv4 或 IPv6 地址，可带 /网段长度"));
     if (list().includes(v)) return entryNote.set(L(`${v} is already on the list`, `${v} 已经在名单里`));
-    draft.set([...list(), v]); note.set(""); adding.set(false);
+    draft.update((d) => ({ add: live().includes(v) ? d.add : [...d.add, v], remove: d.remove.filter((x) => x !== v) })); note.set(""); adding.set(false);
   };
   const save = async (force = false): Promise<void> => {
     busy.set(true); note.set("");
     const r = await props.hub.api("PUT", "/api/allow-ips", { entries: list(), force }).catch(() => null);
     busy.set(false);
-    if (r?.ok) { view.set(r.data as unknown as AllowView); draft.set(null); void watch(); return; }
+    if (r?.ok) { view.set(r.data as unknown as AllowView); clear(); void watch(); return; }
     const msg = String(r?.data.error ?? L(`Couldn’t save (${r?.status ?? "offline"})`, `保存失败（${r?.status ?? "离线"}）`));
     if (r?.data.code === "machines") {
       const a = await showAlert({
@@ -5197,7 +5538,7 @@ function AllowIpRows(props: { hub: Hub }) {
       <Each of={list()} key={(v) => v}>
         {(v, i) => (
           <SettingsItem first={i() === 0} testID={`allow-row-${v()}`} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-            <Text style={{ flex: 1, minWidth: 0, fontFamily: MONO, fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{priv(v())}</Text>
+            <Text style={{ flex: 1, minWidth: 0, fontFamily: MONO, fontSize: touch ? 14 : 12.5, color: colors.text, numberOfLines: 1 }}>{priv(v())}</Text>
             <If when={mine(v())}>
               <Badge label={L("This device", "本设备")} variant="info" />
             </If>
@@ -5222,7 +5563,7 @@ function AllowIpRows(props: { hub: Hub }) {
             <Text testID="allow-note" style={{ fontSize: 13, color: colors.danger, userSelect: "text" }}>{note()}</Text>
           </If>
           <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
-            <Button label={L("Discard", "放弃修改")} variant="ghost" disabled={busy() || !dirty()} onPress={() => { draft.set(null); note.set(""); }} testID="allow-discard" />
+            <Button label={L("Discard", "放弃修改")} variant="ghost" disabled={busy() || !dirty()} onPress={() => { clear(); note.set(""); }} testID="allow-discard" />
             <Button label={busy() ? L("Saving…", "正在保存…") : L("Save", "保存")} variant="primary" disabled={busy() || !dirty()} onPress={() => void save()} testID="allow-save" />
           </View>
         </View>
@@ -5233,16 +5574,14 @@ function AllowIpRows(props: { hub: Hub }) {
         onClose={() => adding.set(false)}
         title={L("Add IP or range", "添加 IP 或网段")}
         subtitle={view()?.ip ? L(`This device's IP: ${priv(view()!.ip)}`, `这台设备的 IP：${priv(view()!.ip)}`) : undefined}
-        footer={
-          <>
-            <If when={view()?.ip && !list().includes(view()!.ip)}>
-              <Button label={L("Use this device's IP", "填入本机 IP")} variant="ghost" onPress={() => { entry.set(view()!.ip); entryNote.set(""); }} testID="allow-use-mine" />
-            </If>
-            <View style={{ flex: 1 }} />
-            <Button label={L("Cancel", "取消")} variant="ghost" onPress={() => adding.set(false)} testID="allow-cancel" />
-            <Button label={L("Add", "添加")} variant="primary" disabled={!entry().trim()} onPress={add} testID="allow-confirm" />
-          </>
+        aside={
+          <If when={view()?.ip && !list().includes(view()!.ip)}>
+            <Button label={L("Use this device's IP", "填入本机 IP")} variant="ghost" onPress={() => { entry.set(view()!.ip); entryNote.set(""); }} testID="allow-use-mine" />
+          </If>
         }
+        action={{ label: L("Add", "添加"), disabled: !entry().trim(), onPress: add, testID: "allow-confirm" }}
+        note={entryNote()}
+        noteTestID="allow-entry-note"
       >
         <Field
           label={L("IP or range", "IP 或网段")}
@@ -5254,9 +5593,6 @@ function AllowIpRows(props: { hub: Hub }) {
           hint={L("Added to the list below; nothing changes until you Save.", "加到下方名单里，点保存后才生效。")}
           onSubmit={add}
         />
-        <If when={entryNote()}>
-          <Text testID="allow-entry-note" style={{ fontSize: 13, color: colors.danger }}>{entryNote()}</Text>
-        </If>
       </FormDialog>
     </>
   );
@@ -5292,7 +5628,7 @@ function McpRows(props: { settings: Settings }) {
               style={{ flex: 1, minWidth: 0, gap: 3 }}
             >
               <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
-                <Text style={{ fontSize: 15.5, fontWeight: "500", color: s().enabled === false ? colors.faint : colors.text, numberOfLines: 1 }}>{s().name}</Text>
+                <Text style={{ fontSize: touch ? 15 : 13, fontWeight: "500", color: s().enabled === false ? colors.faint : colors.text, numberOfLines: 1 }}>{s().name}</Text>
                 <Text style={{ fontSize: 12.5, color: colors.faint }}>{s().type === "http" ? "HTTP" : "stdio"}</Text>
               </View>
               <Text style={{ fontFamily: MONO, fontSize: 12.5, lineHeight: 18, color: colors.muted, numberOfLines: 1 }}>{s().type === "http" ? s().url : joinCommand([s().command ?? "", ...(s().args ?? [])])}</Text>
@@ -5326,19 +5662,19 @@ function PairsField(props: { label: string; value: string; onChange: (v: string)
   return (
     <View style={{ gap: 6 }}>
       <FieldLabel label={props.label} />
-      <Input
-        autoComplete="off"
-        autoCorrect={false}
-        testID={props.testID}
-        multiline
-        value={props.value}
-        onChange={({ value }) => props.onChange(value)}
-        placeholder={props.placeholder}
-        class="placeholder:text-faint"
-        hoverStyle={fieldHover()}
-        focusStyle={fieldFocus()}
-        style={{ ...fieldLook(), height: 88, paddingVertical: 9, fontFamily: MONO, fontSize: 13, lineHeight: 20 }}
-      />
+      <View style={{ ...fieldLook(), paddingHorizontal: 10, paddingVertical: 4, overflow: "hidden" }}>
+        <Input
+          autoComplete="off"
+          autoCorrect={false}
+          testID={props.testID}
+          multiline
+          value={props.value}
+          onChange={({ value }) => props.onChange(value)}
+          placeholder={props.placeholder}
+          class="placeholder:text-faint"
+          style={{ width: "100%", height: 92, paddingHorizontal: 0, paddingVertical: 0, borderWidth: 0, backgroundColor: "transparent", fontFamily: MONO, fontSize: 12.5, lineHeight: 20, color: colors.text }}
+        />
+      </View>
       <FieldHint text={props.hint} />
     </View>
   );
@@ -5367,15 +5703,17 @@ function McpEditor(props: { settings: Settings }) {
     if (p.code === "url") return L("The address starts with https://", "地址以 https:// 开头");
     return L(`${p.field} looks like a key. Add it under Keys and write \${NAME} here`, `${p.field} 看起来是密钥。请在「密钥」里添加，这里写 \${NAME}`);
   };
-  const ok = () => !!d.name().trim() && (d.type() === "http" ? !!d.url().trim() : !!d.command().trim());
+  const ok = () => !!d.name().trim() && (d.type() === "http" ? !!d.url().trim() : !!d.command().trim()) && !props.settings.saving();
   const submit = async () => {
     const s = draft();
     const bad = problem(s);
     if (bad) return d.note.set(bad);
     const cur = list();
     const i = cur.findIndex((o) => o.name === d.editing());
-    close();
-    await save({ mcp_servers: i < 0 ? [...cur, s] : cur.map((o, j) => (j === i ? s : o)) });
+    const was = d.editing(), typed = JSON.stringify([d.name(), d.command(), d.env(), d.url(), d.headers()]);
+    const saved = await save({ mcp_servers: i < 0 ? [...cur, s] : cur.map((o, j) => (j === i ? s : o)) });
+    if (d.editing() !== was || typed !== JSON.stringify([d.name(), d.command(), d.env(), d.url(), d.headers()])) return; // closed meanwhile, or another one is open
+    if (saved) close(); else d.note.set(props.settings.error());
   };
   const remove = async () => {
     const n = d.editing();
@@ -5392,16 +5730,13 @@ function McpEditor(props: { settings: Settings }) {
       scroll
       title={isNew() ? L("Add MCP server", "添加 MCP 服务") : L("Edit MCP server", "编辑 MCP 服务")}
       subtitle={isNew() ? L("Every agent on every machine can use its tools.", "所有机器上的成员都能使用它的工具。") : d.editing()}
-      footer={
-        <>
-          <If when={!isNew()}>
-            <Button label={L("Delete", "删除")} variant="ghost" tone="danger" onPress={() => void remove()} testID="mcp-delete" />
-          </If>
-          <View style={{ flex: 1 }} />
-          <Button label={L("Cancel", "取消")} variant="ghost" onPress={close} testID="mcp-cancel" />
-          <Button label={isNew() ? L("Add", "添加") : L("Save", "保存")} variant="primary" disabled={!ok()} onPress={() => void submit()} testID="mcp-save" />
-        </>
+      aside={
+        <If when={!isNew()}>
+          <Button label={L("Delete", "删除")} variant="ghost" tone="danger" onPress={() => void remove()} testID="mcp-delete" />
+        </If>
       }
+      action={{ label: isNew() ? L("Add", "添加") : L("Save", "保存"), disabled: !ok(), onPress: () => void submit(), testID: "mcp-save" }}
+      note={d.note()}
     >
       <Field label={L("Name", "名称")} value={d.name()} onChange={edit(d.name.set)} placeholder={L("e.g. github", "例如：github")} testID="mcp-name" autoFocus={isNew()} />
       <Segmented
@@ -5422,9 +5757,6 @@ function McpEditor(props: { settings: Settings }) {
         <Field label={L("Address", "地址")} value={d.url()} onChange={edit(d.url.set)} placeholder="https://mcp.example.com/mcp" testID="mcp-url" keyboardType="url" autoComplete="url" />
         <PairsField label={L("Headers", "请求头")} value={d.headers()} onChange={edit(d.headers.set)} placeholder={"Authorization: Bearer ${EXAMPLE_TOKEN}"} hint={L("One Name: value per line.", "每行一个 Name: value。")} testID="mcp-headers" />
       </If>
-      <If when={d.note()}>
-        <Text testID="mcp-note" style={{ fontSize: 13, color: colors.danger }}>{d.note()}</Text>
-      </If>
     </FormDialog>
   );
 }
@@ -5442,7 +5774,7 @@ function SecretRows(props: { settings: Settings }) {
         {(k, i) => (
           <SettingsItem first={i() === 0} testID={`secret-row-${k().name}`} onPress={() => open(k().name)} style={{ flexDirection: "row", alignItems: "center" }}>
             <View accessibilityLabel={L(`Replace key ${k().name}`, `替换密钥 ${k().name}`)} style={{ flex: 1, minWidth: 0, gap: 3 }}>
-              <Text style={{ fontFamily: MONO, fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{k().name}</Text>
+              <Text style={{ fontFamily: MONO, fontSize: touch ? 14 : 12.5, color: colors.text, numberOfLines: 1 }}>{k().name}</Text>
               <Text style={{ fontSize: 12.5, color: colors.faint }}>{L(`Set ${new Date(k().updated).toLocaleDateString()}`, `设置于 ${new Date(k().updated).toLocaleDateString()}`)}</Text>
             </View>
             <SetSecretMark />
@@ -5470,6 +5802,7 @@ function SecretEditor(props: { settings: Settings }) {
     const want = SLACK_KEYS.find((k) => k.name === name)?.prefix;
     if (want && !d.value().trim().startsWith(want)) return d.note.set(L(`This token starts with ${want}`, `这个令牌以 ${want} 开头`));
     if (await st.putSecret(name, want ? d.value().trim() : d.value())) { d.value.set(""); close(); }
+    else d.note.set(st.error()); // the settings page's own line is behind the editor
   };
   const remove = async () => { const n = d.editing()!; close(); await st.putSecret(n, null); };
   const edit = (f: (v: string) => void) => (v: string) => { f(v); d.note.set(""); };
@@ -5485,16 +5818,13 @@ function SecretEditor(props: { settings: Settings }) {
       title={isNew() ? L("Add key", "添加密钥") : known() ? (stored() ? L(`Replace ${known()!.label()}`, `替换 ${known()!.label()}`) : L(`Set ${known()!.label()}`, `设置 ${known()!.label()}`)) : L("Replace key", "替换密钥")}
       subtitle={isNew() ? L("Every machine can use it; it is never shown again after saving.", "所有机器都能使用，保存后不再显示。") : d.editing()}
       mono={!isNew()}
-      footer={
-        <>
-          <If when={!isNew() && stored()}>
-            <Button label={L("Delete", "删除")} variant="ghost" tone="danger" onPress={() => void remove()} testID="secret-delete" />
-          </If>
-          <View style={{ flex: 1 }} />
-          <Button label={L("Cancel", "取消")} variant="ghost" onPress={close} testID="secret-cancel" />
-          <Button label={isNew() ? L("Add", "添加") : stored() ? L("Replace", "替换") : L("Save", "保存")} variant="primary" disabled={!ok()} onPress={() => void submit()} testID="secret-save" />
-        </>
+      aside={
+        <If when={!isNew() && stored()}>
+          <Button label={L("Delete", "删除")} variant="ghost" tone="danger" onPress={() => void remove()} testID="secret-delete" />
+        </If>
       }
+      action={{ label: isNew() ? L("Add", "添加") : stored() ? L("Replace", "替换") : L("Save", "保存"), disabled: !ok(), onPress: () => void submit(), testID: "secret-save" }}
+      note={d.note()}
     >
       <If when={isNew()}>
         <Field label={L("Name", "名称")} value={d.name()} onChange={edit(d.name.set)} placeholder="GITHUB_TOKEN" testID="secret-name" autoFocus hint={L("Write it as ${NAME} in an MCP server.", "在 MCP 服务里写成 ${NAME}。")} />
@@ -5510,9 +5840,6 @@ function SecretEditor(props: { settings: Settings }) {
         hint={isNew() || !stored() ? undefined : L("The current value stays until you replace it.", "替换之前，仍使用当前的值。")}
         onSubmit={() => ok() && void submit()}
       />
-      <If when={d.note()}>
-        <Text testID="secret-note" style={{ fontSize: 13, color: colors.danger }}>{d.note()}</Text>
-      </If>
     </FormDialog>
   );
 }
@@ -5632,7 +5959,7 @@ function SetRow(props: {
       accessibilityState={props.onPress ? { disabled: !!props.disabled } : undefined}
       onPress={press()}
       activeStyle={props.onPress && !props.disabled ? hovered() : undefined}
-      style={{ minHeight: 46, flexDirection: "row", alignItems: "center", gap: 12, paddingLeft: 16, paddingRight: 14, paddingVertical: 9 }}
+      style={{ minHeight: touch ? 46 : 40, flexDirection: "row", alignItems: "center", gap: touch ? 12 : 8, paddingHorizontal: touch ? 16 : 14, paddingVertical: touch ? 9 : 8 }}
     >
       <If when={!props.first}>
         <Separator top inset={props.inset} />
@@ -5644,8 +5971,9 @@ function SetRow(props: {
           style={{
             flexShrink: 1,
             flexGrow: props.badge ? 0 : 1,
-            fontSize: 16,
-            textAlign: props.tone === "danger" && !props.trailing && !props.chevron ? "center" : "left",
+            fontSize: touch ? 16 : 13,
+            fontWeight: props.tone === "accent" ? "500" : "400",
+            textAlign: props.tone === "danger" && props.onPress && !props.trailing && !props.chevron ? "center" : "left",
             color: props.disabled ? colors.faint : props.tone === "danger" ? colors.danger : props.tone === "accent" ? colors.info : colors.text,
             numberOfLines: 1,
           }}
@@ -5660,7 +5988,7 @@ function SetRow(props: {
         {props.below}
       </View>
       <If when={props.value}>
-        <Text style={{ flexShrink: 1, fontSize: 15, color: props.glass ? alpha(colors.text, 0.85) : colors.faint, numberOfLines: 1 }}>{props.value}</Text>
+        <Text style={{ flexShrink: 1, fontSize: touch ? 15 : 13, color: props.glass ? alpha(colors.text, 0.85) : colors.faint, numberOfLines: 1 }}>{props.value}</Text>
       </If>
       {props.trailing}
       <If when={props.chevron}>
@@ -5683,7 +6011,7 @@ function WatchAgentRow(props: { id: "slack" | "discord"; settings: Settings; ord
     <If when={props.order}>
       <SettingsItem testID={`${props.id}-agent`} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
         <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-          <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{L("Agent priority", "Agent 优先级")}</Text>
+          <Text style={{ fontSize: touch ? 14.5 : 13, color: colors.text, numberOfLines: 1 }}>{L("Agent priority", "Agent 优先级")}</Text>
           <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 2 }}>{props.hint}</Text>
         </View>
         <Dropdown
@@ -5725,23 +6053,26 @@ const SLACK_LIMITS = [0, 5, 10, 20];
 const slackLimitLabel = (n: number) => n === 0 ? L("Never, ask me", "不代答，全部问我") : L(`${n} replies`, `${n} 条`);
 
 /** The channels Noop may answer in: DMs first (always), one row per channel with Remove, then Add. Each change saves. */
-function SlackChannelRows(props: { channels: string[]; names?: Record<string, string>; save: (list: string[]) => Promise<void> | void }) {
-  const adding = signal(false), entry = signal(""), note = signal("");
+function SlackChannelRows(props: { channels: string[]; names?: Record<string, string>; save: (list: string[]) => Promise<boolean> }) {
+  const adding = signal(false), entry = signal(""), note = signal(""), busy = signal(false);
   const parsed = () => slackChannels(entry());
   const openAdd = () => { entry.set(""); note.set(""); adding.set(true); };
-  const add = () => {
+  const add = async () => {
+    if (busy()) return;
     const ids = parsed();
     if (!ids.length) return note.set(L("Paste a channel link or ID (it starts with C, e.g. C0123ABCD)", "请粘贴频道链接或 ID（以 C 开头，如 C0123ABCD）"));
     const fresh = ids.filter((c) => !props.channels.includes(c));
     if (!fresh.length) return note.set(L("Already on the list", "已经在列表里"));
-    adding.set(false);
-    void props.save([...props.channels, ...fresh]);
+    busy.set(true);
+    if (await props.save([...props.channels, ...fresh])) adding.set(false);
+    else note.set(L("Not saved. Try again.", "没有保存成功，请重试。"));
+    busy.set(false);
   };
   return (
     <>
       <SettingsItem first testID="slack-channel-dm" style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
         <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-          <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{L("Direct messages", "私信")}</Text>
+          <Text style={{ fontSize: touch ? 14.5 : 13, color: colors.text, numberOfLines: 1 }}>{L("Direct messages", "私信")}</Text>
           <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>{L("Always allowed", "始终允许")}</Text>
         </View>
       </SettingsItem>
@@ -5749,10 +6080,10 @@ function SlackChannelRows(props: { channels: string[]; names?: Record<string, st
         {(c) => (
           <SettingsItem testID={`slack-channel-${c()}`} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
             <If when={props.names?.[c()]} else={
-              <Text testID={`slack-channel-name-${c()}`} style={{ flex: 1, minWidth: 0, fontFamily: MONO, fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{`#${c()}`}</Text>
+              <Text testID={`slack-channel-name-${c()}`} style={{ flex: 1, minWidth: 0, fontFamily: MONO, fontSize: touch ? 14 : 12.5, color: colors.text, numberOfLines: 1 }}>{`#${c()}`}</Text>
             }>
               <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                <Text testID={`slack-channel-name-${c()}`} style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{`#${props.names![c()]}`}</Text>
+                <Text testID={`slack-channel-name-${c()}`} style={{ fontSize: touch ? 14.5 : 13, color: colors.text, numberOfLines: 1 }}>{`#${props.names![c()]}`}</Text>
                 <Text style={{ fontFamily: MONO, fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>{c()}</Text>
               </View>
             </If>
@@ -5767,13 +6098,8 @@ function SlackChannelRows(props: { channels: string[]; names?: Record<string, st
         onClose={() => adding.set(false)}
         title={L("Add channel", "添加频道")}
         subtitle={L("In Slack: channel name → Copy link, or the ID at the bottom of the channel details", "在 Slack 里：点频道名 → 复制链接，或频道详情底部的 ID")}
-        footer={
-          <>
-            <View style={{ flex: 1 }} />
-            <Button label={L("Cancel", "取消")} variant="ghost" onPress={() => adding.set(false)} testID="slack-channel-cancel" />
-            <Button label={L("Add", "添加")} variant="primary" disabled={!entry().trim()} onPress={add} testID="slack-channel-confirm" />
-          </>
-        }
+        action={{ label: L("Add", "添加"), disabled: !entry().trim() || busy(), onPress: () => void add(), testID: "slack-channel-confirm" }}
+        note={note()}
       >
         <Field
           label={L("Channel link or ID", "频道链接或 ID")}
@@ -5783,11 +6109,8 @@ function SlackChannelRows(props: { channels: string[]; names?: Record<string, st
           testID="slack-channel-entry"
           autoFocus
           hint={parsed().length > 1 ? L(`Adds ${parsed().length} channels`, `将添加 ${parsed().length} 个频道`) : L("Several at once: separate with commas", "一次添加多个：用逗号分隔")}
-          onSubmit={add}
+          onSubmit={() => void add()}
         />
-        <If when={note()}>
-          <Text testID="slack-channel-note" style={{ fontSize: 13, color: colors.danger }}>{note()}</Text>
-        </If>
       </FormDialog>
     </>
   );
@@ -5840,7 +6163,7 @@ function SlackCheckRows(props: { hub: Hub; view: () => SlackView; reload: () => 
     <>
       <SettingsItem testID="slack-check" style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
         <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-          <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{L("Check permissions", "检查权限")}</Text>
+          <Text style={{ fontSize: touch ? 14.5 : 13, color: colors.text, numberOfLines: 1 }}>{L("Check permissions", "检查权限")}</Text>
           <Text testID="slack-check-note" style={{ fontSize: 12.5, color: note() ? colors.danger : colors.faint, numberOfLines: 2 }}>
             {note() || L("Asks Slack whether the tokens, permissions and channels work", "向 Slack 确认令牌、权限和频道是否正常")}
           </Text>
@@ -5853,7 +6176,7 @@ function SlackCheckRows(props: { hub: Hub; view: () => SlackView; reload: () => 
             <SettingsItem testID="slack-check-summary" onPress={() => open.set(!expanded())} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
               <Indicator status={bad().some((i) => i.status === "fail") ? "error" : bad().length ? "waiting" : "online"} />
               <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                <Text testID="slack-check-result" style={{ fontSize: 14.5, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>
+                <Text testID="slack-check-result" style={{ fontSize: touch ? 14.5 : 13, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>
                   {bad().length ? L(`${bad().length} of ${c().items.length} checks need attention`, `${c().items.length} 项检查中 ${bad().length} 项有问题`) : L(`All ${c().items.length} checks passed`, `${c().items.length} 项检查全部通过`)}
                 </Text>
                 <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>{L(`Checked at ${time(c().at)}`, `检查于 ${time(c().at)}`)}</Text>
@@ -5904,6 +6227,91 @@ const DISCORD_PORTAL = "https://discord.com/developers/applications";
 
 /** Settings → Discord: connect a bot of your own in four steps, pick the channels Noop watches, and the reply rules.
  *  Like Settings → Slack, but Noop speaks as its own bot to a community, not as the owner. */
+function GithubSettings(props: { hub: Hub; settings: Settings; Wrap: (p: { title: string; hint?: string; children: JSX.Element }) => JSX.Element }) {
+  const { view, save } = props.settings;
+  const draft = props.settings.drafts.repo;
+  const currentRepos = () => {
+    const cur = (view()?.current as Record<string, unknown> | undefined)?.github as { repos?: string[] } | undefined;
+    const eff = view()?.effective?.github;
+    const list = Array.isArray(cur?.repos) ? cur!.repos : Array.isArray(eff?.repos) ? eff!.repos : [];
+    return [...new Set(list.map((x) => String(x).trim().toLowerCase()).filter(Boolean))];
+  };
+  const mergeMethod = (): "squash" | "merge" | "rebase" => {
+    const cur = (view()?.current as Record<string, unknown> | undefined)?.github as { default_merge_method?: string } | undefined;
+    const eff = view()?.effective?.github?.default_merge_method;
+    const m = cur?.default_merge_method ?? eff ?? "squash";
+    return m === "merge" || m === "rebase" ? m : "squash";
+  };
+  /** Shows the list at once; a refused save puts the previous one back. */
+  const setRepos = async (next: string[]) => {
+    const before = currentRepos();
+    props.hub.setPrRepos(next);
+    const saved = await save({ github: { repos: next } });
+    if (!saved) { props.hub.setPrRepos(before); void props.hub.loadPrs(); } // with the pull requests taken off with it
+    return saved;
+  };
+  const addRepo = async () => {
+    const typed = untracked(draft);
+    const raw = typed.trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "").replace(/\/+$/, "");
+    const m = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/.exec(raw);
+    if (!m) return;
+    const slug = m[1].toLowerCase();
+    draft.set("");
+    const next = currentRepos().includes(slug) ? currentRepos() : [...currentRepos(), slug];
+    if (await setRepos(next)) void props.hub.refreshPrs(true, slug);
+    else if (!untracked(draft)) draft.set(typed);
+  };
+  const removeRepo = (slug: string) => {
+    void setRepos(currentRepos().filter((x) => x !== slug.toLowerCase()));
+  };
+  const Wrap = props.Wrap;
+  return (
+    <View style={{ gap: 22 }}>
+      <Wrap
+        title={L("Repositories", "关联仓库")}
+        hint={L("Only open PRs from these repositories are tracked and shown in the Pull Requests switcher (in this order).", "仅跟踪以下仓库的 Open PR，并按此顺序显示在 Pull Requests 的项目切换菜单中。")}
+      >
+        <SettingsItem first style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <TextField
+              testID="github-repo-input"
+              value={draft()}
+              onChange={draft.set}
+              onSubmit={() => void addRepo()}
+              placeholder="owner/repo"
+            />
+          </View>
+          <Button testID="github-repo-add" size="sm" variant="secondary" label={L("Add", "添加")} disabled={!draft().trim()} onPress={() => void addRepo()} />
+        </SettingsItem>
+        <Each of={currentRepos()} key={(r) => r}>
+          {(r) => (
+            <SettingsItem style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+              <Text style={{ fontSize: 13, fontFamily: MONO, color: colors.text }}>{r()}</Text>
+              <IconButton icon="close" size="sm" label={L(`Remove ${r()}`, `移除 ${r()}`)} onPress={() => removeRepo(r())} />
+            </SettingsItem>
+          )}
+        </Each>
+      </Wrap>
+
+      <Wrap title={L("Pull Requests", "合并偏好")} hint={L("Default merge method used when merging approved PRs from Noop.", "在 Noop 中直接合并已通过 PR 时的默认合并方式。")}>
+        <SettingsItem first style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+          <Text style={{ fontSize: 13.5, color: colors.text }}>{L("Default merge method", "默认合并方式")}</Text>
+          <Segmented<"squash" | "merge" | "rebase">
+            accessibilityLabel={L("Default merge method", "默认合并方式")}
+            value={mergeMethod()}
+            onChange={(m) => save({ github: { default_merge_method: m } })}
+            options={[
+              { value: "squash", label: "Squash" },
+              { value: "merge", label: "Merge" },
+              { value: "rebase", label: "Rebase" },
+            ]}
+          />
+        </SettingsItem>
+      </Wrap>
+    </View>
+  );
+}
+
 function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: string; hint?: string; children: JSX.Element }) => JSX.Element }) {
   const st = props.settings;
   const { view, save } = st;
@@ -5914,10 +6322,10 @@ function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: string;
   const saved = () => !!has("DISCORD_BOT_TOKEN");
   const d = st.secretDraft;
   const openKey = (name: string) => { d.name.set(name); d.value.set(""); d.note.set(""); d.editing.set(name); };
-  const signature = signal<string | undefined>(undefined);
-  const saveSignature = () => { if (signature() === undefined) return; void save(patches.discord({ signature: signature()! })); signature.set(undefined); };
-  const keywords = signal<string | undefined>(undefined);
-  const saveKeywords = () => { if (keywords() === undefined) return; void save(patches.discord({ keywords: keywords()!.split(/[,，\n]/).map((k) => k.trim()).filter(Boolean) })); keywords.set(undefined); };
+  const signature = st.drafts.discordSignature;
+  const saveSignature = () => void saveDraft(signature, (v) => save(patches.discord({ signature: v })));
+  const keywords = st.drafts.discordKeywords;
+  const saveKeywords = () => void saveDraft(keywords, (v) => save(patches.discord({ keywords: v.split(/[,，\n]/).map((k) => k.trim()).filter(Boolean) })));
   const open = (url: string) => void openUrl(url).catch(() => st.error.set(L("Could not open the browser", "无法打开浏览器")));
   const invite = () => { const v = dv(); if (v?.app) open(discordInviteUrl(v.app, v.permissions)); };
   const watchedIn = (g: string) => dv()?.rules.guilds.find((x) => x.id === g)?.channels ?? [];
@@ -5945,7 +6353,7 @@ function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: string;
               <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
                   <Indicator status={DISCORD_STATE(v(), saved()).status} />
-                  <Text testID="discord-state" style={{ fontSize: 14.5, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{DISCORD_STATE(v(), saved()).label}</Text>
+                  <Text testID="discord-state" style={{ fontSize: touch ? 14.5 : 13, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{DISCORD_STATE(v(), saved()).label}</Text>
                 </View>
                 <If when={v().state === "connected" && v().bot}>
                   <Text testID="discord-account" style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>{`@${v().bot} · ${L(`${(v().guilds ?? []).length} ${(v().guilds ?? []).length === 1 ? "server" : "servers"}`, `${(v().guilds ?? []).length} 个服务器`)}`}</Text>
@@ -5971,7 +6379,7 @@ function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: string;
               {(s, i) => (
                 <SettingsItem first={i() === 0} testID={`discord-step-${s().id}`} onPress={s().run} style={{ flexDirection: "row", alignItems: "center" }}>
                   <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                    <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{s().title}</Text>
+                    <Text style={{ fontSize: touch ? 14.5 : 13, color: colors.text, numberOfLines: 1 }}>{s().title}</Text>
                     <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 2 }}>{s().hint}</Text>
                   </View>
                   <Button label={s().action} size="sm" variant="secondary" onPress={s().run} testID={`discord-step-${s().id}-open`} />
@@ -5980,7 +6388,7 @@ function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: string;
             </Each>
             <SettingsItem testID="discord-key-DISCORD_BOT_TOKEN" onPress={() => openKey("DISCORD_BOT_TOKEN")} style={{ flexDirection: "row", alignItems: "center" }}>
               <View accessibilityLabel={L("Bot token", "Bot 令牌")} style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{L("3. Bot token", "3. Bot 令牌")}</Text>
+                <Text style={{ fontSize: touch ? 14.5 : 13, color: colors.text, numberOfLines: 1 }}>{L("3. Bot token", "3. Bot 令牌")}</Text>
                 <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 2 }}>{has("DISCORD_BOT_TOKEN") ? L(`Set ${new Date(has("DISCORD_BOT_TOKEN")!.updated).toLocaleDateString()}`, `设置于 ${new Date(has("DISCORD_BOT_TOKEN")!.updated).toLocaleDateString()}`) : DISCORD_KEYS[0]!.hint()}</Text>
               </View>
               <If when={has("DISCORD_BOT_TOKEN")} else={<Button label={L("Paste", "粘贴")} size="sm" variant="secondary" onPress={() => openKey("DISCORD_BOT_TOKEN")} testID="discord-key-set" />}>
@@ -5989,7 +6397,7 @@ function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: string;
             </SettingsItem>
             <SettingsItem testID="discord-step-invite" onPress={invite} style={{ flexDirection: "row", alignItems: "center" }}>
               <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{L("4. Invite the bot to your servers", "4. 邀请 Bot 加入服务器")}</Text>
+                <Text style={{ fontSize: touch ? 14.5 : 13, color: colors.text, numberOfLines: 1 }}>{L("4. Invite the bot to your servers", "4. 邀请 Bot 加入服务器")}</Text>
                 <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 2 }}>{v().app ? L("Opens Discord with the minimum permissions filled in: pick a server, then Authorize", "打开 Discord，最小权限已填好：选择服务器，点 Authorize") : L("Available once the bot is connected", "Bot 连上之后可用")}</Text>
               </View>
               <Button label={L("Invite", "邀请")} size="sm" variant="secondary" disabled={!v().app} onPress={invite} testID="discord-invite" />
@@ -6006,7 +6414,7 @@ function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: string;
                   <>
                     <SettingsItem first={gi() === 0} testID={`discord-guild-${g().id}`} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
                       <Icon name="layers" size={16} tint={colors.muted} />
-                      <Text style={{ flex: 1, minWidth: 0, fontSize: 14.5, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{g().name}</Text>
+                      <Text style={{ flex: 1, minWidth: 0, fontSize: touch ? 14.5 : 13, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{g().name}</Text>
                       <Dropdown
                         testID={`discord-add-${g().id}`}
                         label={L("Watch", "关注")}
@@ -6019,7 +6427,7 @@ function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: string;
                     <Each of={watchedIn(g().id)} key={(c) => c}>
                       {(c) => (
                         <SettingsItem testID={`discord-channel-${c()}`} style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingLeft: 40 }}>
-                          <Text style={{ flex: 1, minWidth: 0, fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{`#${chName(g(), c())}`}</Text>
+                          <Text style={{ flex: 1, minWidth: 0, fontSize: touch ? 14.5 : 13, color: colors.text, numberOfLines: 1 }}>{`#${chName(g(), c())}`}</Text>
                           <IconButton testID={`discord-channel-remove-${c()}`} icon="close" label={L(`Stop watching #${chName(g(), c())}`, `不再关注 #${chName(g(), c())}`)} size="sm" onPress={() => setChannel(g(), c(), false)} />
                         </SettingsItem>
                       )}
@@ -6035,7 +6443,7 @@ function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: string;
           )}>
             <SettingsItem first testID="discord-limit" style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
               <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{L("Answers per day", "每天解答上限")}</Text>
+                <Text style={{ fontSize: touch ? 14.5 : 13, color: colors.text, numberOfLines: 1 }}>{L("Answers per day", "每天解答上限")}</Text>
                 <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 2 }}>{L("Past the limit, questions wait for the digest", "超过上限后，问题留到每日汇总")}</Text>
               </View>
               <Dropdown
@@ -6058,9 +6466,7 @@ function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: string;
                 testID="discord-signature"
               />
               <If when={signature() !== undefined}>
-                <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
-                  <Button label={L("Save", "保存")} size="sm" variant="primary" onPress={saveSignature} testID="discord-save" />
-                </View>
+                <DraftActions testID="discord-signature" saveID="discord-save" busy={st.saving() > 0} onSave={saveSignature} onDiscard={() => signature.set(undefined)} />
               </If>
             </View>
             <View style={{ gap: 12, paddingHorizontal: 14, paddingVertical: 12 }}>
@@ -6074,9 +6480,7 @@ function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: string;
                 testID="discord-keywords"
               />
               <If when={keywords() !== undefined}>
-                <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
-                  <Button label={L("Save", "保存")} size="sm" variant="primary" onPress={saveKeywords} testID="discord-keywords-save" />
-                </View>
+                <DraftActions testID="discord-keywords" saveID="discord-keywords-save" busy={st.saving() > 0} onSave={saveKeywords} onDiscard={() => keywords.set(undefined)} />
               </If>
             </View>
           </W>
@@ -6099,8 +6503,8 @@ function SlackSettings(props: { hub: Hub; settings: Settings; Wrap: (p: { title:
   const saved = () => SLACK_KEYS.every((k) => has(k.name));
   const d = st.secretDraft;
   const openKey = (name: string) => { d.name.set(name); d.value.set(""); d.note.set(""); d.editing.set(name); };
-  const signature = signal<string | undefined>(undefined);
-  const saveSignature = () => { if (signature() === undefined) return; void save(patches.slack({ signature: signature()! })); signature.set(undefined); };
+  const signature = st.drafts.slackSignature;
+  const saveSignature = () => void saveDraft(signature, (v) => save(patches.slack({ signature: v })));
   const create = () => { const m = sv()?.manifest; if (m) void openUrl(slackCreateUrl(m)).catch(() => st.error.set(L("Could not open the browser", "无法打开浏览器"))); };
   return (
     <If when={sv()} else={<W title="Slack"><Text style={{ padding: 14, fontSize: 14, color: colors.faint }}>{view() ? L("The primary machine runs an older Noop: update it to use Slack.", "主控机的 Noop 版本较旧，更新后才能使用 Slack。") : L("Loading…", "读取中…")}</Text></W>}>
@@ -6114,7 +6518,7 @@ function SlackSettings(props: { hub: Hub; settings: Settings; Wrap: (p: { title:
               <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
                   <Indicator status={SLACK_STATE(v(), saved()).status} />
-                  <Text testID="slack-state" style={{ fontSize: 14.5, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{SLACK_STATE(v(), saved()).label}</Text>
+                  <Text testID="slack-state" style={{ fontSize: touch ? 14.5 : 13, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{SLACK_STATE(v(), saved()).label}</Text>
                 </View>
                 {/* Connected: who on one line (the handle first, a long workspace name truncates), today's count on the next, so neither wraps mid-phrase. */}
                 <If when={v().state === "connected"}>
@@ -6142,7 +6546,7 @@ function SlackSettings(props: { hub: Hub; settings: Settings; Wrap: (p: { title:
           )}>
             <SettingsItem first testID="slack-step-create" onPress={create} style={{ flexDirection: "row", alignItems: "center" }}>
               <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{L("1. Create the Slack app", "1. 创建 Slack App")}</Text>
+                <Text style={{ fontSize: touch ? 14.5 : 13, color: colors.text, numberOfLines: 1 }}>{L("1. Create the Slack app", "1. 创建 Slack App")}</Text>
                 <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 2 }}>{L("Opens Slack with everything filled in: pick your workspace, then Create", "打开 Slack，配置已填好：选择工作区，点 Create")}</Text>
               </View>
               <Button label={L("Open Slack", "打开 Slack")} size="sm" variant="secondary" onPress={create} testID="slack-create" />
@@ -6151,7 +6555,7 @@ function SlackSettings(props: { hub: Hub; settings: Settings; Wrap: (p: { title:
               {(k, i) => (
                 <SettingsItem testID={`slack-key-${k().name}`} onPress={() => openKey(k().name)} style={{ flexDirection: "row", alignItems: "center" }}>
                   <View accessibilityLabel={k().label()} style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                    <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{`${i() + 2}. ${k().label()}`}</Text>
+                    <Text style={{ fontSize: touch ? 14.5 : 13, color: colors.text, numberOfLines: 1 }}>{`${i() + 2}. ${k().label()}`}</Text>
                     <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 2 }}>{has(k().name) ? L(`Set ${new Date(has(k().name)!.updated).toLocaleDateString()}`, `设置于 ${new Date(has(k().name)!.updated).toLocaleDateString()}`) : k().hint()}</Text>
                   </View>
                   <If when={has(k().name)} else={<Button label={L("Paste", "粘贴")} size="sm" variant="secondary" onPress={() => openKey(k().name)} testID={`slack-key-set-${k().name}`} />}>
@@ -6168,7 +6572,7 @@ function SlackSettings(props: { hub: Hub; settings: Settings; Wrap: (p: { title:
           )}>
             <SettingsItem first testID="slack-limit" style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
               <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{L("Replies per day", "每天代答上限")}</Text>
+                <Text style={{ fontSize: touch ? 14.5 : 13, color: colors.text, numberOfLines: 1 }}>{L("Replies per day", "每天代答上限")}</Text>
                 <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 2 }}>{L("Past the limit, every message waits for you", "超过上限后，消息都等你处理")}</Text>
               </View>
               <Dropdown
@@ -6203,9 +6607,7 @@ function SlackSettings(props: { hub: Hub; settings: Settings; Wrap: (p: { title:
                 <Text style={{ fontSize: 11.5, color: colors.faint }}>{(signature() ?? v().rules.signature).trim() || slackSignature(v().user)}</Text>
               </View>
               <If when={signature() !== undefined}>
-                <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
-                  <Button label={L("Save", "保存")} size="sm" variant="primary" onPress={saveSignature} testID="slack-save" />
-                </View>
+                <DraftActions testID="slack-signature" saveID="slack-save" busy={st.saving() > 0} onSave={saveSignature} onDiscard={() => signature.set(undefined)} />
               </If>
             </View>
           </W>
@@ -6235,12 +6637,22 @@ type Choice = { id: string; label: string; detail?: string; testID: string };
 /** Pick one of a few: a radio set of rows, the chosen one checked. */
 const Choices = SettingsChoices;
 
+/**
+ * The grouped pages of phones, as the system's Settings: cards one step above the page in both appearances. Both colors
+ * come from the theme, so a palette change moves the page, its header and its cards together.
+ */
+const groupedPage = () => (!touch || isDark() ? colors.background : token("muted"));
+const groupedCard = () => (isDark() ? colors.surface : colors.field);
+/** The routes drawn by `Grouped`, whose header takes the same color as the page under it. */
+const isGrouped = (r: Route) => touch && !(r.name === "team" && isWide()) && ["team", "settings", "notify", "member", "routine", "rules"].includes(r.name);
+const pageColor = (r: Route) => (isGrouped(r) ? groupedPage() : colors.background);
+
 /** A page of sections on the grouped background. */
 function Grouped(props: { testID?: string; settings?: Settings; children: JSX.Element }) {
   return (
-    <View style={{ flex: 1, backgroundColor: platform.os === "ios" ? (isDark() ? "#1c1c1e" : "#f2f2f2") : colors.background }}>
+    <View testID="grouped-page" style={{ flex: 1, backgroundColor: groupedPage() }}>
       <If when={props.settings}><SaveNote settings={props.settings!} /></If>
-      <Scroll testID={props.testID} style={{ flex: 1 }}>
+      <Scroll testID={props.testID} fadingEdgeLength={LIST_FADE} style={{ flex: 1 }}>
         <View style={{ width: "100%", maxWidth: 640, alignSelf: "center", gap: 24, paddingTop: 16, paddingBottom: Math.max(32, safeArea().bottom + 16) }}>{props.children}</View>
       </Scroll>
     </View>
@@ -6324,6 +6736,10 @@ function PhoneSettings(props: { hub: Hub; push: Push; settings: Settings; onOpen
         {row("claude", false)}
         {row("slack", false, () => slackShort(eff()?.slack))}
         {row("discord", false, () => discordShort(eff()?.discord))}
+        {row("github", false, () => {
+          const n = eff()?.github?.repos?.length ?? props.hub.prs().repos?.length ?? 0;
+          return n ? String(n) : undefined;
+        })}
       </Section>
       <Section title={L("System", "系统")}>
         {row("storage", true, () => view() ? L(`${mediaDaysOf(view())} days`, `${mediaDaysOf(view())} 天`) : undefined)}
@@ -6413,10 +6829,10 @@ function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Pu
                 </Section>
                 <If when={(e().hosts ?? []).length > 0}>
                   <Section title={L("Machine tags", "机器标签")} hint={TAGS_HINT()}>
-                    <HostTagRows hosts={e().hosts ?? []} save={save} />
+                    <HostTagRows hosts={e().hosts ?? []} settings={props.settings} />
                   </Section>
                   <Section title={L("Machine priority", "机器优先级")} hint={PRIORITY_HINT()}>
-                    <HostPriorityRows hosts={e().hosts ?? []} save={save} row={(host, i, input, primary) => <SetRow first={i === 0} label={host} badge={primary ? <PrimaryBadge host={host} /> : undefined} trailing={input} />} />
+                    <HostPriorityRows hosts={e().hosts ?? []} settings={props.settings} row={(host, i, input, primary) => <SetRow first={i === 0} label={host} badge={primary ? <PrimaryBadge host={host} /> : undefined} trailing={input} />} />
                   </Section>
                 </If>
               </If>
@@ -6448,6 +6864,9 @@ function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Pu
       <If when={is("discord")}>
         <DiscordSettings settings={props.settings} Wrap={Section} />
       </If>
+      <If when={is("github")}>
+        <GithubSettings hub={props.hub} settings={props.settings} Wrap={Section} />
+      </If>
       <If when={is("storage")}>
         <Section title={L("Image retention", "图片保留")} hint={MEDIA_HINT()}>
           <MediaDaysChoices settings={props.settings} />
@@ -6465,10 +6884,10 @@ function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Pu
             leading={<Indicator status={props.hub.conn() === "live" ? "online" : props.hub.conn() === "unauthorized" || props.hub.conn() === "blocked" ? "error" : "waiting"} />}
             label={hostText(props.hub.cfg.url)}
           />
-          <SetRow label={demoLabel(props.hub.cfg)} onPress={() => void toggleDemo(props.hub.cfg)} testID="switch-demo" inset={0} />
+          <SetRow label={demoLabel(props.hub.cfg)} onPress={() => void toggleDemo(props.hub.cfg, { keepSettingsTab: "account", onNeedLogin: props.onDisconnect })} testID="switch-demo" inset={0} />
         </Section>
         <Section title={L("IP allow-list", "IP 白名单")} hint={ALLOW_HINT()}>
-          <AllowIpRows hub={props.hub} />
+          <AllowIpRows hub={props.hub} settings={props.settings} />
         </Section>
         <Section title={L("Privacy", "隐私")} hint={L("Server addresses, emails and IPs show as **** while this is off, so screenshots and screen sharing stay safe.", "关闭时，服务器地址、邮箱和 IP 都显示为 ****，截图或共享屏幕时不会泄露。")}>
           <SetRow first label={L("Show addresses and emails", "显示地址和邮箱")} trailing={<PrivateSwitch />} />
@@ -6695,6 +7114,7 @@ function RuleDoc(props: { hub: Hub; path: string; wide: boolean }) {
 
 /** The commands a "/" draft matches, above the composer. While it shows, Up / Down (and Ctrl+P / Ctrl+N) move the
  * pick, Tab or Return runs it, Escape closes the list (clearing the "/"). */
+/** Nex CommandPalette-style Liquid Glass slash command menu above the composer. */
 function CommandList(props: {
   items: CommandItem[];
   selected: number;
@@ -6715,36 +7135,66 @@ function CommandList(props: {
       testID="commands"
       role="menu"
       accessibilityLabel={L("Commands", "指令")}
-      style={{ width: "100%", maxWidth: 380, borderRadius: radius.card, borderCurve: "continuous", borderWidth: 1, borderColor: surfaceEdge(), backgroundColor: colors.surface, padding: 4, overflow: "hidden" }}
+      style={{
+        width: "100%",
+        maxWidth: 440,
+        padding: 6,
+        overflow: "hidden",
+        ...toastGlassSurface(12),
+      }}
     >
       <Each of={props.items} key={(c) => c.id}>
-        {(c, i) => (
-          <View
-            testID={`command-${c().id}`}
-            role="menuitem"
-            accessibilityLabel={c().name}
-            accessibilityState={{ selected: i() === props.selected }}
-            onPress={() => props.onRun(c())}
-            onMouseEnter={() => props.onHover(i())}
-            style={{ flexDirection: "row", alignItems: "center", gap: 10, height: 34, paddingHorizontal: 10, borderRadius: 8, backgroundColor: i() === props.selected ? colors.raised : undefined }}
-          >
-            <Text style={{ flexShrink: 0, maxWidth: 180, fontSize: 14.5, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>{`/${c().name}`}</Text>
-            <Text style={{ flex: 1, minWidth: 0, fontSize: 13, color: colors.faint, numberOfLines: 1 }}>{c().detail}</Text>
-            <If when={i() === props.selected && !props.touch}>
-              <Text style={{ fontSize: 12, color: colors.faint }}>↵</Text>
-            </If>
-          </View>
-        )}
+        {(c, i) => {
+          const sel = () => i() === props.selected;
+          return (
+            <View
+              testID={`command-${c().id}`}
+              role="menuitem"
+              accessibilityLabel={c().name}
+              accessibilityState={{ selected: sel() }}
+              onPress={() => props.onRun(c())}
+              onMouseEnter={() => props.onHover(i())}
+              hoverStyle={sel() ? undefined : { backgroundColor: colors.glassHover }}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 9,
+                height: props.touch ? 40 : 32,
+                paddingHorizontal: 10,
+                borderRadius: 8,
+                borderCurve: "continuous",
+                backgroundColor: sel() ? colors.info : "transparent",
+                cursor: "default",
+                transitionProperty: "background-color",
+                transitionDuration: 100,
+              }}
+            >
+              <Icon name={c().id.startsWith("builtin:") ? "refresh" : "terminal"} size={14} tint={sel() ? "#ffffff" : colors.muted} />
+              <Text style={{ flexShrink: 0, maxWidth: 180, fontSize: 13, fontWeight: "600", color: sel() ? "#ffffff" : colors.text, numberOfLines: 1 }}>{`/${c().name}`}</Text>
+              <Text style={{ flex: 1, minWidth: 0, fontSize: 12, color: sel() ? "rgba(255,255,255,0.82)" : colors.muted, numberOfLines: 1 }}>{c().detail}</Text>
+              <If when={sel() && !props.touch}>
+                <Text style={{ fontSize: 11.5, fontWeight: "600", color: "rgba(255,255,255,0.85)" }}>↵</Text>
+              </If>
+            </View>
+          );
+        }}
       </Each>
       <If when={!props.items.length}>
-        <Text style={{ paddingHorizontal: 10, paddingVertical: 8, fontSize: 14, color: colors.muted }}>{L("No matching commands", "没有匹配的指令")}</Text>
+        <Text style={{ paddingHorizontal: 10, paddingVertical: 10, fontSize: 13, color: colors.muted }}>{L("No matching commands", "没有匹配的指令")}</Text>
       </If>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 12, height: 30, paddingHorizontal: 10, marginTop: 2, borderTopWidth: 0.5, borderTopColor: surfaceEdge() }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 10, height: 30, paddingHorizontal: 10, marginTop: 4, borderTopWidth: 0.5, borderTopColor: cardEdge() }}>
         <If when={!props.touch}>
-          <Text style={{ flex: 1, fontSize: 12, color: colors.faint }}>{L("↑↓ Select · ↵ Run · Esc Close", "↑↓ 选择 · ↵ 执行 · Esc 关闭")}</Text>
+          <Text style={{ flex: 1, fontSize: 11.5, color: colors.faint }}>{L("↑↓ Select · ↵ Run · Esc Close", "↑↓ 选择 · ↵ 执行 · Esc 关闭")}</Text>
         </If>
-        <View testID="manage-commands" role="button" onPress={props.onManage} style={{ marginLeft: props.touch ? 0 : undefined }}>
-          <Text style={{ fontSize: 12.5, color: colors.accent }}>{L("Manage…", "管理…")}</Text>
+        <View
+          testID="manage-commands"
+          role="button"
+          onPress={props.onManage}
+          hoverStyle={{ opacity: 0.8 }}
+          style={{ marginLeft: props.touch ? 0 : undefined, flexDirection: "row", alignItems: "center", gap: 4, cursor: "default" }}
+        >
+          <Icon name="sliders" size={12} tint={colors.info} />
+          <Text style={{ fontSize: 12, fontWeight: "500", color: colors.info }}>{L("Manage…", "管理指令…")}</Text>
         </View>
       </View>
     </View>
@@ -6765,6 +7215,7 @@ const SHORTCUTS = (): [string, string][] => [
   ["Esc", L("Cancel reply / leave the message box / close", "取消回复 / 离开输入框 / 关闭")],
   [keymap.label("shift+escape"), L("Maximize / restore report reader", "放大 / 还原阅读栏")],
   [keymap.label("mod+,"), L("Team settings", "团队设置")],
+  [keymap.label("mod+shift+p"), "Pull Requests"],
   [keymap.label("mod+b"), L("Show / hide sidebar", "显示 / 隐藏侧栏")],
   [keymap.label("mod+shift+l"), L("Toggle light / dark", "切换浅色 / 深色")],
   ["?", L("All keyboard shortcuts", "快捷键一览")],
@@ -6777,6 +7228,7 @@ function HelpSheet(props: { open: boolean; onClose: () => void }) {
     <Dialog
       testID="help"
       open={props.open}
+      autoFocus={false}
       animation="fade"
       onOpenChange={({ open }) => !open && props.onClose()}
       backdropClass="bg-scrim"
@@ -6795,9 +7247,9 @@ function HelpSheet(props: { open: boolean; onClose: () => void }) {
           overflow: "hidden",
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", paddingLeft: 20, paddingRight: 10, height: 56, borderBottomWidth: 0.5, borderBottomColor: surfaceEdge() }}>
+        <View style={{ flexDirection: "row", alignItems: "center", paddingLeft: 20, paddingRight: 14, height: 56, borderBottomWidth: 0.5, borderBottomColor: surfaceEdge() }}>
           <Text style={{ flex: 1, fontSize: 17, fontWeight: "600", color: colors.text }}>{L("Keyboard shortcuts", "键盘快捷键")}</Text>
-          <IconButton icon="close" label={L("Close", "关闭")} shortcut="Esc" onPress={props.onClose} />
+          <CloseButton label={L("Close", "关闭")} shortcut="Esc" onPress={props.onClose} />
         </View>
         <View style={{ paddingVertical: 8 }}>
           <Each of={SHORTCUTS()}>
@@ -6831,17 +7283,24 @@ type Route =
   | { name: "routine"; routine: string }
   | { name: "rules" }
   | { name: "tasks" }
+  | { name: "prs" }
+  | { name: "pr"; id: string }
   | { name: "reports" }
   | { name: "doc"; path: string };
 const CHANNEL: Route = { name: "channel" };
 
 /**
- * The phone sidebar's sheet: Liquid Glass, as the macOS sidebar. iOS 26 takes the bare material (`menuGlass`); Android 12+
- * and earlier iOS a tinted blur; where nothing is drawn behind (Android before 12) it stays the opaque sidebar color.
+ * The phone sidebar's sheet: Liquid Glass, as the macOS sidebar. iOS 26 takes the bare material (`menuGlass`); Android 12+,
+ * phone browsers and earlier iOS a tinted blur; where nothing is drawn behind (Android before 12) it stays the opaque sidebar color.
  * Only the edge away from the screen's side is rounded.
  */
 const drawerGlass = (): ViewStyle => ({
   ...(platform.os === "ios" ? menuGlass(colors.sidebar, corner.sheet) : glass(colors.sidebar, corner.sheet)),
+  // the conversation behind stays a blur of color, not lines of text between the rows (as the composer's glass)
+  ...(iosGlass ? { backgroundColor: alpha(colors.sidebar, 0.78) } : {}),
+  // Android's glass is a light frost in the dark appearance too, and in a phone's browser the dimmed page behind turns a
+  // light sheet grey: a blur under a nearly opaque tint keeps the sheet the sidebar's color
+  ...(platform.os !== "ios" ? { glassEffect: undefined, backgroundColor: alpha(colors.sidebar, noBackdropBlur ? 1 : 0.92) } : {}),
   borderTopLeftRadius: 0,
   borderBottomLeftRadius: 0,
   borderWidth: 0,
@@ -6895,8 +7354,41 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     sidebarOpen.set(open);
   };
   const help = signal(false);
+  const resumeTab = reopenSettingsTab;
+  reopenSettingsTab = null;
+  if (resumeTab) settings.tab.set(resumeTab);
+  const settingsOpen = signal(false);
+  if (resumeTab && wide()) {
+    // Let the previous hub's secondary NSWindow finish closing before reopening under the same window id.
+    const t = setTimeout(() => settingsOpen.set(true), hasWindow ? 80 : 0);
+    cleanup(() => clearTimeout(t));
+  }
+  const settingsWinRef = signal<WindowRef | null>(null);
+  const settingsWinFocused = computed(() => settingsWinRef()?.state()?.focused ?? true);
+  // Clamp secondary Settings window inside the display's visible bounds when opened
+  effect(() => {
+    if (!hasWindow || !settingsOpen()) return;
+    const t = setTimeout(() => {
+      const w = untracked(settingsWinRef);
+      const st = w?.state();
+      const area = st?.display?.visibleBounds;
+      if (!w || !st || !area) return;
+      const m = 12;
+      const b = st.bounds;
+      const width = Math.min(b.size.width, area.size.width - m * 2);
+      const height = Math.min(b.size.height, area.size.height - m * 2);
+      const clamp = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), hi);
+      const x = clamp(b.origin.x, area.origin.x + m, area.origin.x + area.size.width - width - m);
+      const y = clamp(b.origin.y, area.origin.y + m, area.origin.y + area.size.height - height - m);
+      if (x !== b.origin.x || y !== b.origin.y || width !== b.size.width || height !== b.size.height) {
+        w.setBounds({ origin: { x, y }, size: { width, height } });
+      }
+    }, 50);
+    cleanup(() => clearTimeout(t));
+  });
+  dialogLayer(() => !hasWindow && settingsOpen() && wide(), () => settingsOpen.set(false));
   // The pages: the channel at the bottom, what the sidebar, a link or settings opened above it.
-  const nav = createNavStack<Route>([CHANNEL]);
+  const nav = createNavStack<Route>(resumeTab && !wide() ? [CHANNEL, { name: "team" }] : [CHANNEL]);
   const top = () => { const r = nav.routes(); return r[r.length - 1]; };
   // Any page change (settings, a task, back) takes the keyboard down with the input it served.
   let lastTop: Route | undefined;
@@ -6907,7 +7399,11 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   effect(() => { const r = top(); readerAt.set(r.name === "task" ? `task:${r.id}` : r.name === "channel" ? `channel:${scope() ?? ""}` : r.name); });
   const scoped = () => { const slug = scope(); return slug ? channels.list().find((c) => c.slug === slug) : undefined; };
   // Analytics: the page's kind only; a channel's slug, a task id or a doc path never leaves the device.
-  effect(() => { const r = top(); chatScreen.set(r.name === "channel" ? (scope() ? "/channel" : "/chat") : r.name === "team" ? "/settings" : r.name === "settings" ? `/settings/${r.section}` : `/${r.name}`); });
+  effect(() => {
+    if (settingsOpen() && wide()) { chatScreen.set("/settings"); return; }
+    const r = top();
+    chatScreen.set(r.name === "channel" ? (scope() ? "/channel" : "/chat") : r.name === "team" ? "/settings" : r.name === "settings" ? `/settings/${r.section}` : `/${r.name}`);
+  });
   cleanup(() => chatScreen.set(null));
   const openScope = (slug: string | null) => { drawer.set(false); nav.popToRoot(); scope.set(slug); };
   // a channel's history beyond what this device holds; what is said there arrives live like the main chat's
@@ -6926,7 +7422,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   /** A task: from a machine's page it goes on top (back returns to the machine), else in place. */
   const openTask = (id: string) => {
     const t = untracked(top);
-    if (t.name === "host" || t.name === "tasks" || t.name === "reports" || (t.name === "channel" && untracked(scope))) { drawer.set(false); nav.push({ name: "task", id }); }
+    if (t.name === "host" || t.name === "tasks" || t.name === "prs" || t.name === "pr" || t.name === "reports" || (t.name === "channel" && untracked(scope))) { drawer.set(false); nav.push({ name: "task", id }); }
     else show({ name: "task", id });
   };
   taskLink = openTask;
@@ -6992,9 +7488,30 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   const readerWide = signal(false);
   /** The width beside the navigation sidebar: the page's room. */
   const chatRoom = () => windowSize().width - (wide() && sidebarOpen() ? size.sidebar : 0);
+  /** The PR page shows its list and the selected PR side by side; without the room, a PR is a page of its own over the list. */
+  const prsBoth = computed(() => wide() && chatRoom() >= PRS_BOTH);
+  const prId = signal<string | null>(null);
+  const openPrs = () => { prId.set(null); show({ name: "prs" }); };
+  const selectPr = (id: string | null) => {
+    const t = untracked(top);
+    if (!id || (untracked(prsBoth) && t.name !== "pr")) { prId.set(id); return; }
+    // the page's shortcuts also reach it under a task or a report, which stays on top
+    if (t.name !== "prs" && t.name !== "pr") return;
+    prId.set(id);
+    if (t.name === "prs") nav.push({ name: "pr", id });
+    else if (t.id !== id) nav.replace({ name: "pr", id });
+  };
+  // An iPad turned, a window widened: the open PR moves beside the list (`PrsPage` opens its page the other way).
+  effect(() => {
+    if (!prsBoth()) return;
+    const routes = untracked(nav.routes);
+    // one opened from a message has no list under it and stays
+    const list = routes.findIndex((r) => r.name === "prs");
+    if (list >= 0 && routes.some((r, i) => i > list && r.name === "pr")) nav.setRoutes(routes.filter((r, i) => i < list || r.name !== "pr"));
+  });
   /**
-   * macOS, wide: the chat floats as a pane of clear Liquid Glass inset from the window's edges, on the window's glass (the
-   * sidebar material), with no fill of its own, a faint hairline rim drawing its edge, and no shadow (a shadow under a
+   * macOS, wide: the chat floats as a pane inset from the window's edges, on the window's base, both plain fills, a faint
+   * hairline rim drawing its edge, and no shadow (a shadow under a
    * see-through pane is a mask the window server redraws on every frame of a resize).
    */
   // The same card with the sidebar folded away, inset on its left too, so its bar and title do not move.
@@ -7207,6 +7724,14 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   const taskFolds = signal<Record<string, Folded | null>>({});
   const taskActs = signal<Record<string, TaskActs | null>>({});
   const actsOf = (r: Route): TaskActs | null => (r.name === "task" ? taskActs()[r.id] ?? null : null);
+  /** iOS: a Pull Requests page's actions, in its navigation bar. */
+  const prBars = signal<Record<string, PrsBar>>({});
+  const prBarKey = (r: Route) => (r.name === "pr" ? r.id : r.name);
+  const prBarOf = (r: Route): PrsBar | null => (r.name === "prs" || r.name === "pr" ? prBars()[prBarKey(r)] ?? null : null);
+  const setPrBar = platform.os === "ios" ? (r: Route) => (bar: PrsBar | null) => prBars.update((m) => {
+    const { [prBarKey(r)]: _, ...rest } = m;
+    return bar ? { ...rest, [prBarKey(r)]: bar } : rest;
+  }) : null;
   /** A task's Done and Cancel, as the bar's other small buttons. */
   const TaskActButtons = (p: { acts: TaskActs }) => (
     <If when={!p.acts.busy} else={<Text style={{ fontSize: 13, color: colors.muted, paddingHorizontal: 6 }}>{L("Working…", "处理中…")}</Text>}>
@@ -7346,7 +7871,6 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     draft.set("");
     replyTo.set(null);
     attachments.set([]);
-    viewing.set(null);
     attachNote.set(null);
     inputHeight.set(28);
     const id = `local:${crypto.randomUUID()}`;
@@ -7355,18 +7879,15 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   }
 
   // Images the owner attaches: pasted, dropped on the window, or picked.
-  const { list: attachments, note: attachNote, attach, unattach: dropAttachment, attachUris, paste } = createAttachments();
+  const { list: attachments, note: attachNote, attach, unattach, attachUris, paste } = createAttachments();
   /** The attached images (pasted text files are not paged through as images). */
   const imageAttachments = () => attachments().filter((a) => a.type !== "text/markdown");
-  /** The thumbnail whose full-size view is open; it pages through every attached image. */
-  const viewing = signal<string | null>(null);
-  const viewingIndex = () => Math.max(0, imageAttachments().findIndex((a) => a.id === viewing()));
+  const viewAttachment = (id: string) => {
+    const images = imageAttachments();
+    void openMedia(images.map((a) => ({ src: a.preview, name: a.name })), images.findIndex((a) => a.id === id));
+  };
   // A file drag over the window: null when none, else the offered files (empty until the shell reports them).
   const dropping = signal<string[] | null>(null);
-  function unattach(id: string) {
-    if (viewing() === id) viewing.set(null);
-    dropAttachment(id);
-  }
   async function pickImages() {
     try {
       const picked = await Picker.pickImages({ multiple: true, limit: 10 });
@@ -7486,6 +8007,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   const canSend = () => !!draft().trim() || attachments().length > 0;
   const compactComposer = () => !focused() && !draft() && !attachments().length && !replyTo() && speech() === "off";
   const answer = (ref: string, c: string) => {
+    if (untracked(answeredAll).has(ref)) return; // a second press before the card has locked
     clearNotification(ref);
     return send(`${ref} ${c}`, null, undefined, [], true);
   };
@@ -7626,8 +8148,20 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     else show({ name: "rules" });
   };
   const openTeam = () => {
-    if (untracked(top).name === "team") { drawer.set(false); nav.popToRoot(); }
-    else show({ name: "team" });
+    if (wide()) {
+      drawer.set(false);
+      if (hasWindow) {
+        if (untracked(settingsOpen)) Window.get("settings")?.focus();
+        else settingsOpen.set(true);
+      } else {
+        settingsOpen.set(!untracked(settingsOpen));
+      }
+    } else if (untracked(top).name === "team") {
+      drawer.set(false);
+      nav.popToRoot();
+    } else {
+      show({ name: "team" });
+    }
   };
   // The tray menu counts the decisions waiting and opens the one the keys act on, or the team settings.
   effect(() => props.onTray?.({ pending: waitingCount(), review: () => { const ref = untracked(target); if (ref) pick(ref); }, settings: openTeam }));
@@ -7650,8 +8184,10 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   }));
   cleanup(() => props.onMenu?.(null));
 
+  /** The conversation's own keys rest while a dialog is over it. */
+  const uncovered = (run: () => unknown) => () => { if (!untracked(layers).length) run(); };
   // Shortcuts. Single keys never fire while typing (`notEditing`).
-  keymap.bind("mod+enter", submit, { when: "always" });
+  keymap.bind("mod+enter", uncovered(submit), { when: "always" });
   keymap.bind("mod+k", () => composer?.focus(), { when: "always" });
   // Mod+Z recalls a held message only while the draft is empty and one is held; otherwise the key stays with the
   // composer, whose own undo / redo must keep working.
@@ -7662,28 +8198,29 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   });
   keymap.bind("mod+,", openTeam, { when: "always" });
   keymap.bind("mod+b", () => setSidebarOpen(!untracked(sidebarOpen)), { when: "always" });
+  keymap.bind("mod+shift+p", openPrs, { when: "always" });
   keymap.bind("mod+shift+l", toggleTheme, { when: "always" });
   keymap.bind(
     {
       "/": () => composer?.focus(),
       "shift+/": () => help.set(!untracked(help)),
-      j: () => step(1),
-      k: () => step(-1),
-      r: () => target() && reply(target()!),
+      j: uncovered(() => step(1)),
+      k: uncovered(() => step(-1)),
+      r: uncovered(() => target() && reply(target()!)),
       g: jumpToEnd,
       "shift+g": jumpToEnd,
-      ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [String(i + 1), () => choose(i)])),
+      ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [String(i + 1), uncovered(() => choose(i))])),
     },
     { when: "notEditing" },
   );
   // The same moves with Alt work while typing, so the cursor never has to leave the composer.
   keymap.bind(
     {
-      "alt+j": () => step(1),
-      "alt+k": () => step(-1),
-      "alt+r": () => target() && reply(target()!),
+      "alt+j": uncovered(() => step(1)),
+      "alt+k": uncovered(() => step(-1)),
+      "alt+r": uncovered(() => target() && reply(target()!)),
       "alt+g": jumpToEnd,
-      ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`alt+${i + 1}`, () => choose(i)])),
+      ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`alt+${i + 1}`, uncovered(() => choose(i))])),
     },
     { when: "always" },
   );
@@ -7718,6 +8255,8 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       onMachine={openHost}
       onSettings={openTeam}
       onRules={() => openRules()}
+      prs={() => top().name === "prs" || top().name === "pr"}
+      onPrs={openPrs}
       tasks={() => top().name === "tasks"}
       onTasks={() => show({ name: "tasks" })}
       reports={() => top().name === "reports"}
@@ -7752,6 +8291,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
             <List
               testID="timeline"
               each={timeline()}
+              fadingEdgeLength={{ start: 16, end: 20 }}
               viewabilityConfig={{ minimumViewTime: 300 }}
               onViewableItemsChange={({ viewableItems }) => {
                 firstVisibleRow = viewableItems.reduce((m, t) => Math.min(m, t.index ?? Infinity), Infinity);
@@ -7888,6 +8428,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
             <If when={!atEnd() && shown().length > 0}>
               <View style={{ position: "absolute", left: 0, right: 0, bottom: composerHeight() + 4, paddingVertical: 4, alignItems: "center", pointerEvents: "box-none" }}>
                 <View
+                  testID="to-end"
                   role="button"
                   accessibilityLabel={L("Back to bottom", "回到底部")}
                   onPress={jumpToEnd}
@@ -7898,20 +8439,15 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                     gap: 8,
                     height: 38,
                     paddingHorizontal: 16,
-                    ...glass(unseen() ? colors.accentFill : colors.surface, 19),
-                    backgroundColor: platform.os === "linux" || (platform.os === "android" && Number(platform.version) < 31)
-                      ? (unseen() ? colors.accentFill : colors.surface)
-                      : (unseen() ? alpha(colors.accentFill, 0.85) : alpha(colors.surface, 0.25)),
-                    borderWidth: platform.os === "ios" || platform.os === "macos" ? 0 : 1,
-                    boxShadow: "0 4px 16px rgba(0,0,0,0.08)",
+                    ...clearGlassPill({ radius: 19, interactive: true, tone: unseen() ? "accent" : "neutral" }),
                   }}
                 >
-                  <Icon name="arrow-down" size={15} tint={unseen() ? colors.onAccent : colors.text} />
-                  <Text style={{ fontSize: 14, fontWeight: "600", color: unseen() ? colors.onAccent : colors.text }}>
+                  <Icon name="arrow-down" size={15} tint={unseen() ? "#ffffff" : colors.text} />
+                  <Text style={{ fontSize: 14, fontWeight: "600", color: unseen() ? "#ffffff" : colors.text }}>
                     {unseen() ? L(`${unseen()} new messages`, `${unseen()} 条新消息`) : L("Back to bottom", "回到底部")}
                   </Text>
                   <If when={!touch}>
-                    <Text style={{ fontSize: 12, color: unseen() ? alpha(colors.onAccent, 0.7) : colors.faint }}>G</Text>
+                    <Text style={{ fontSize: 12, color: unseen() ? "rgba(255,255,255,0.78)" : colors.faint }}>G</Text>
                   </If>
                 </View>
               </View>
@@ -7970,16 +8506,26 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
               <If when={slash() != null}>
                 <CommandList
                   items={commands()}
-                  selected={commands().indexOf(pickedCommand()!)}
+                  selected={commands().length ? Math.min(cmdSel(), commands().length - 1) : -1}
                   touch={touch}
                   onHover={(i) => cmdSel.set(i)}
                   onMove={(d) => { const n = untracked(commands).length; if (n) cmdSel.set((untracked(cmdSel) + d + n) % n); }}
                   onRun={(c) => runCommand(c)}
                   onClose={() => draft.set("")}
-                  onManage={() => { draft.set(""); openTeam(); }}
+                  onManage={() => {
+                    draft.set("");
+                    if (wide()) {
+                      settings.tab.set("commands");
+                      if (hasWindow && untracked(settingsOpen)) Window.get("settings")?.focus();
+                      else settingsOpen.set(true);
+                    } else {
+                      nav.push({ name: "settings", section: "commands" });
+                    }
+                  }}
                 />
               </If>
               <View
+                testID="composer-box"
                 style={{
                   flexDirection: "column",
                   alignItems: "stretch",
@@ -8029,11 +8575,11 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                         {(a) => (
                           <View testID="attachment" style={{ width: 64, height: 64 }}>
                             <If when={a().type === "text/markdown"} else={
-                              <ImageMenu src={a().preview} name={a().name} onZoom={() => viewing.set(a().id)}>
+                              <MediaMenu src={a().preview} name={a().name} onZoom={() => viewAttachment(a().id)}>
                                 <View
                                   role="button"
                                   accessibilityLabel={L(`View ${a().name}`, `查看 ${a().name}`)}
-                                  onPress={() => viewing.set(a().id)}
+                                  onPress={() => viewAttachment(a().id)}
                                   style={{ width: 64, height: 64, cursor: "pointer" }}
                                 >
                                   <Image
@@ -8041,7 +8587,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                                     style={{ width: 64, height: 64, borderRadius: radius.inset, backgroundColor: colors.inset, objectFit: "cover" }}
                                   />
                                 </View>
-                              </ImageMenu>
+                              </MediaMenu>
                             }>
                               <PastedDoc name={a().name} size={64} />
                             </If>
@@ -8064,16 +8610,6 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                         )}
                       </Each>
                     </View>
-                    <Dialog
-                      open={viewing() != null}
-                      animation="fade"
-                      onOpenChange={({ open }) => !open && viewing.set(null)}
-                      {...viewerDialog()}
-                    >
-                      <If when={viewing() != null}>
-                        <ImagePager urls={imageAttachments().map((a) => a.preview)} names={imageAttachments().map((a) => a.name)} start={viewingIndex} onClose={() => viewing.set(null)} />
-                      </If>
-                    </Dialog>
                   </>
                 </If>
                 <If when={attachNote()}>
@@ -8108,7 +8644,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                   }}
                   // the text's height, plus the 2 + 2 of padding below, or the last line scrolls under the bottom edge
                   onContentSizeChange={({ size: s }) => inputHeight.set(Math.min(220, Math.max(28, s.height + 4)))}
-                  placeholder={replyTo() ? L(`Reply to ${replyTo()}…`, `回复 ${replyTo()}…`) : scope() ? L(`Message #${scoped()?.name ?? scope()}`, `在 #${scoped()?.name ?? scope()} 里讨论…`) : wide() ? L("Tell the team what to do, e.g. review the open pull requests", "给团队下指令，例如：审查一遍待处理的 PR") : L("Tell the team what to do…", "给团队下指令…")}
+                  placeholder={replyTo() ? L(`Reply to ${replyTo()}…`, `回复 ${replyTo()}…`) : scope() ? L(`Message #${scoped()?.name ?? scope()}`, `在 #${scoped()?.name ?? scope()} 里讨论…`) : L("Message your team…", "给团队发消息…")}
                   class={platform.os === "ios" ? "placeholder:text-muted-foreground" : "placeholder:text-faint"}
                   style={{
                     height: compactComposer() ? (touch ? 44 : 36) : inputHeight(),
@@ -8186,6 +8722,8 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       case "team": return wide() ? L("Team settings", "团队设置") : L("Settings", "设置");
       case "task": return L(`Task ${r.id}`, `任务 ${r.id}`);
       case "tasks": return L("All tasks", "全部任务");
+      case "prs": return "Pull Requests";
+      case "pr": return r.id.slice(r.id.lastIndexOf("/") + 1).replace("#", " #");
       case "reports": return L("Reports", "报告");
       case "host": return L(`Machine ${r.host}`, `机器 ${r.host}`);
       case "notify": return L("Notifications", "通知");
@@ -8244,9 +8782,9 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
         // edge as from its top and bottom, give or take.
         paddingRight: (hasWindow ? titleBar().right : 0) + (macHead() ? 8 : wide() ? 16 : 8),
         borderBottomWidth: 0.5,
-        // In the floating pane a see-through hairline, as the pane's rim, so the glass shows through it too.
+        // In the floating pane a see-through hairline, as the pane's rim, so what is under it shows through.
         borderBottomColor: floating() ? alpha(colors.text, isDark() ? 0.1 : 0.06) : surfaceEdge(),
-        backgroundColor: seeThrough(p.route) ? "transparent" : colors.background,
+        backgroundColor: seeThrough(p.route) ? "transparent" : pageColor(p.route),
       }}
     >
       <If when={!wide() && p.route === CHANNEL}>
@@ -8255,7 +8793,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       <If when={wide() && !sidebarOpen()}>
         <IconButton icon="sidebar" size={macHead() ? "sm" : undefined} label={L("Show sidebar", "显示侧栏")} shortcut={keymap.label("mod+b")} onPress={() => setSidebarOpen(true)} />
       </If>
-      <If when={below(p.route)}>
+      <If when={wide() && p.route.name === "prs" ? undefined : below(p.route)}>
         {(b) => (
           <View
             role="button"
@@ -8284,11 +8822,68 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       </If>
     </View>
   );
+  const prBridge: PrsHubBridge = {
+    prs: hub.prs,
+    configuredRepos: () => {
+      const cur = (settings.view()?.current as Record<string, unknown> | undefined)?.github as { repos?: string[] } | undefined;
+      const eff = settings.view()?.effective?.github;
+      const list = Array.isArray(cur?.repos) ? cur!.repos : Array.isArray(eff?.repos) ? eff!.repos : [];
+      return [...new Set(list.map((x) => String(x).trim().toLowerCase()).filter(Boolean))];
+    },
+    events: hub.events,
+    api: hub.api,
+    onRefresh: hub.refreshPrs,
+    onLoadPrs: hub.loadPrs,
+    onLoadDetail: hub.loadPrDetail,
+    onSendToTask: (taskId, text) => hub.send(text, taskId, [], true).then(() => {}),
+    pendingPrOps: hub.pendingPrOps,
+    prOpSettled: hub.prOpSettled,
+    onMarkPrOpPending: hub.markPrOpPending,
+    onClearPrOpPending: hub.clearPrOpPending,
+    onPatchPrOptimistic: hub.patchPrOptimistic,
+    onOpenTask: openTask,
+    onOpenDocFile: (path) => nav.push({ name: "doc", path }),
+    onOpenMediaDoc: (path, name) => reading.set({ src: mediaUrl(hub.cfg.url, hub.cfg.token, path), name, at: readerAt() }),
+    onOpenDecision: (id) => { nav.popToRoot(); pick(id); },
+    onOpenGithubSettings: () => {
+      if (wide()) {
+        settings.tab.set("github");
+        if (hasWindow && untracked(settingsOpen)) Window.get("settings")?.focus();
+        else settingsOpen.set(true);
+      } else nav.push({ name: "settings", section: "github" });
+    },
+    onToast: settings.toast.show,
+  };
+  // Merging from a message: the same confirmation as on the PR's page, over the conversation.
+  const prMerge = createPrMerge(prBridge);
+  const openPrPage = (id: string) => { drawer.set(false); nav.push({ name: "pr", id }); };
+  prHost = {
+    bridge: prBridge,
+    onOpen: openPrPage,
+    onMerge: (pr) => {
+      prMerge.useDefaultMethod(pr);
+      prMerge.confirm(pr);
+      // the list has no descriptions: the commit's comes with the details
+      if (!pr.detailFetchedAt || pr.detailFetchedAt < pr.updatedAt) void hub.loadPrDetail(pr.repo, pr.number);
+    },
+  };
+  cleanup(() => { prHost = null; forgetPrRows(); });
+  effect(() => tellPrOp(prBridge));
   const content = (r: Route) => {
     switch (r.name) {
       case "channel": return channelPage();
       case "task": return <TaskDetail hub={hub} id={r.id} wide={wide()} onFold={(f) => taskFolds.update((m) => ({ ...m, [r.id]: f }))} onActions={(a) => taskActs.update((m) => ({ ...m, [r.id]: a }))} />;
       case "tasks": return <TaskHistory hub={hub} wide={wide()} onTask={openTask} />;
+      case "prs": return (
+        <PrsPage
+          wide={prsBoth()}
+          bridge={prBridge}
+          selectedId={prId()}
+          onSelect={selectPr}
+          onBar={setPrBar?.(r)}
+        />
+      );
+      case "pr": return <PrsPage alone onBar={setPrBar?.(r)} wide={false} bridge={prBridge} selectedId={r.id} onSelect={selectPr} onGone={() => nav.remove(r)} />;
       case "reports": return <ReportsPage docs={allReports()} wide={wide()} width={chatRoom()} onOpen={(d) => reading.set({ src: d.src, name: d.name, at: readerAt() })} />;
       case "host": return <MachineDetail hub={hub} host={r.host} wide={wide()} onTask={openTask} />;
       case "team":
@@ -8297,7 +8892,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
             when={wide()}
             else={<PhoneSettings hub={hub} push={push} settings={settings} onOpen={(x) => nav.push(x)} onDisconnect={props.onDisconnect} />}
           >
-            <TeamSettings hub={hub} push={push} settings={settings} wide={wide()} onRules={() => openRules(true)} onConnection={props.onConnection} onDisconnect={props.onDisconnect} onMachine={(host) => nav.push({ name: "host", host })} />
+            <TeamSettings hub={hub} push={push} settings={settings} wide={wide()} onClose={() => nav.pop()} onRules={() => openRules(true)} onConnection={props.onConnection} onDisconnect={props.onDisconnect} onMachine={(host) => nav.push({ name: "host", host })} />
           </If>
         );
       case "settings": return <PhoneSettingsSection section={r.section} hub={hub} push={push} settings={settings} onOpen={(x) => nav.push(x)} onDisconnect={props.onDisconnect} />;
@@ -8320,15 +8915,9 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
         if (!onChannel()) nav.popToRoot();
         void attachUris(uris);
       }}
-      // macOS and Windows: a tint over the window's material (the sidebar material, Acrylic), which shows through
-      // around the floating pane
-      style={{ flex: 1, flexDirection: "row", backgroundColor: windowMaterial ? alpha(colors.sidebar, platform.os === "macos" ? 0.6 : 0.93) : colors.sidebar, overflow: "hidden" }}
+      // Windows: a tint over the window's Acrylic, which shows through around the floating pane. macOS: a plain fill
+      style={{ flex: 1, flexDirection: "row", backgroundColor: platform.os === "macos" ? macWindowBase() : windowMaterial ? alpha(colors.sidebar, 0.93) : colors.sidebar, overflow: "hidden" }}
     >
-      <If when={platform.os === "macos" && hasWindow}>
-        {/* Liquid Glass over the window's material, behind the sidebar and around the floating pane; tinted enough to read
-            as the window's base, so the brighter pane and the selected row's raised capsule stand on it (as Rex's) */}
-        <View style={{ position: "absolute", top: 0, bottom: 0, left: 0, right: 0, ...glass(colors.sidebar, 0), backgroundColor: alpha(colors.sidebar, 0.45), borderWidth: 0, boxShadow: "none", pointerEvents: "none" }} />
-      </If>
       <If when={wide() && sidebarOpen()}>
         <View onTouchStartCapture={() => { if (platform.os === "macos" && focused()) composer?.blur(); }} style={{ width: size.sidebar, paddingTop: sidebarInset }}>{sidebar(false)}</View>
       </If>
@@ -8346,7 +8935,8 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
             animation={wide() && index() <= 1 ? "none" : "default"}
             title={titleOf(route)}
             header={systemHeader ? undefined : <Bar route={route} />}
-            headerBackTitle={backTitle(route)}
+            // a PR's bar holds its number and a button too: a short way back
+            headerBackTitle={route.name === "prs" && platform.os === "ios" ? "PRs" : backTitle(route)}
             headerLeft={systemHeader && route === CHANNEL && !wide() ? <IconButton icon="menu" label={L("Menu", "菜单")} onPress={() => drawer.set(true)} /> : undefined}
             // iOS draws the bar's trailing buttons itself: the channel's gear, a task's Done and Cancel (a lone symbol would press only
             // the first view of headerRight, so a task page must not inherit the channel's gear)
@@ -8354,16 +8944,20 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
               : actsOf(route) && !actsOf(route)!.busy ? { headerRightItems: [
                 { key: "finish-task", symbol: "checkmark", label: L("Done", "完成"), onPress: () => actsOf(route)?.finish() },
                 { key: "cancel-task", symbol: "xmark", label: L("Cancel task", "取消任务"), onPress: () => actsOf(route)?.cancel() },
-              ] } : undefined}
+              ] }
+              : prBarOf(route) ? { headerRightItems: prBarOf(route)!.items() } : undefined}
             headerTitle={
               // phones: a folded page's compact title replaces the system title until its head is back in sight
-              systemHeader && folded(route) ? <FoldedTitle folded={folded(route)!} stacked /> : undefined
+              systemHeader && folded(route) ? <FoldedTitle folded={folded(route)!} stacked /> : prBarOf(route)?.title?.()
             }
             headerRight={systemHeader && route === CHANNEL ? <View style={{ flexDirection: "row", alignItems: "center" }}><IconButton icon="sliders" label={L("Settings", "设置")} onPress={openTeam} testID="settings-top" /></View>
-              : systemHeader && actsOf(route) ? <TaskActButtons acts={actsOf(route)!} /> : undefined}
-            // Windows: the page's own opaque fill (the window's color) would hide the Acrylic under the floating pane.
-            contentBackground={!(platform.os === "windows" && seeThrough(route))}
-            style={{ backgroundColor: seeThrough(route) ? "transparent" : colors.background }}
+              : systemHeader && actsOf(route) ? <TaskActButtons acts={actsOf(route)!} /> : prBarOf(route)?.right()}
+            // the page's own opaque fill is the system window's color (macOS's neutral #1e1e1e when dark), not the theme's: it
+            // would hide the pane's fill and sit lighter than the cards on it
+            contentBackground={!seeThrough(route)}
+            style={{ backgroundColor: seeThrough(route) ? "transparent" : pageColor(route) }}
+            // phones: the system header in the page's color (Android's own is a Material grey, off the theme)
+            headerStyle={systemHeader ? { backgroundColor: pageColor(route), color: colors.text, tintColor: colors.text } : undefined}
           >
             {content(route)}
           </NavPage>
@@ -8379,6 +8973,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
         <Dialog
           testID="doc-dialog"
           open={!!shownDoc()}
+          autoFocus={false}
           animation="fade"
           onOpenChange={({ open }) => { if (!open) reading.set(null); }}
           backdropClass="bg-scrim"
@@ -8422,7 +9017,11 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
         </Sheet>
       </If>
 
-      <SettingsToast state={settings.toast} />
+      <PrMergeDialog bridge={prBridge} merge={prMerge} />
+
+      <If when={!(hasWindow && settingsOpen() && wide())}>
+        <SettingsToast state={settings.toast} />
+      </If>
       <If when={toast()}>
         {(t) => (
           <Overlay style={{ top: touch ? safeArea().top + 8 : size.bar + 10, left: 0, right: 0, alignItems: "center", paddingHorizontal: 12, pointerEvents: "box-none" }}>
@@ -8432,9 +9031,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
               <Toast testID="decision-notification" transitionStatus="present" swipeDirection="up"
                 accessibilityLabel={L(`New decision ${t().ref}: ${t().text}`, `新决策 ${t().ref}：${t().text}`)}
                 onDismissRequest={() => toast.set(null)}
-                style={{ width: "100%", flexDirection: "row", alignItems: "flex-start", borderRadius: radius.card,
-                  borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface,
-                  boxShadow: "0 4px 16px rgba(0,0,0,0.12)" }}>
+                style={{ width: "100%", flexDirection: "row", alignItems: "flex-start", ...toastGlassSurface(touch ? 18 : 14) }}>
                 <BaseButton testID="toast" accessibilityLabel={L(`View ${t().ref}`, `查看 ${t().ref}`)}
                   class="focus-visible:ring-2 focus-visible:ring-ring active:opacity-70"
                   onPress={() => {
@@ -8462,6 +9059,95 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
         )}
       </If>
 
+      {/* Native secondary Settings Window on desktop (Nex-style 780×600, parentCenter, closeOnEscape); centered Dialog fallback on Web */}
+      <If
+        when={hasWindow}
+        else={
+          <Dialog
+            testID="settings-dialog"
+            open={settingsOpen() && wide()}
+            animation="fade"
+            onOpenChange={({ open }) => { if (!open) settingsOpen.set(false); }}
+            backdropClass="bg-scrim"
+            style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 24, pointerEvents: "box-none" }}
+          >
+            <View
+              style={{
+                width: "100%",
+                maxWidth: 860,
+                height: "100%",
+                maxHeight: 660,
+                borderRadius: 16,
+                borderCurve: "continuous",
+                borderWidth: 0.5,
+                borderColor: colors.border,
+                backgroundColor: colors.background,
+                overflow: "hidden",
+                boxShadow: isDark() ? "0 24px 64px rgba(0,0,0,0.65)" : "0 24px 64px rgba(15,23,42,0.22)",
+              }}
+            >
+              <If when={settingsOpen() && wide()}>
+                <TeamSettings
+                  hub={hub}
+                  push={push}
+                  settings={settings}
+                  wide={true}
+                  onClose={() => settingsOpen.set(false)}
+                  onRules={() => { settingsOpen.set(false); openRules(true); }}
+                  onConnection={props.onConnection}
+                  onDisconnect={() => { settingsOpen.set(false); props.onDisconnect(); }}
+                  onMachine={(host) => { settingsOpen.set(false); nav.push({ name: "host", host }); }}
+                />
+              </If>
+            </View>
+          </Dialog>
+        }
+      >
+        <Window
+          id="settings"
+          open={settingsOpen()}
+          ref={(r) => settingsWinRef.set(r)}
+          onOpenChange={({ open }) => settingsOpen.set(open)}
+          title={L("Settings", "设置")}
+          titleBar={{ style: "hidden", height: 52, ...(platform.os === "macos" ? { controlsOffset: { x: 18, y: 23 } } : {}) }}
+          parent="main"
+          defaultPosition="parentCenter"
+          defaultSize={{ width: 780, height: 600 }}
+          minSize={{ width: 660, height: 460 }}
+          transparent={platform.os === "macos"}
+          backdrop={platform.os === "windows" ? "sidebar" : "none"}
+          closeOnEscape={layers().length === 0}
+        >
+          <View
+            style={{ flex: 1 }}
+            macos={{
+              backdrop:
+                platform.os === "macos" && Number.parseInt(platform.version, 10) < 26
+                  ? { material: "underWindowBackground", blending: "behindWindow", state: "active" }
+                  : undefined,
+            }}
+          >
+            <If when={settingsOpen()}>
+              <TeamSettings
+                hub={hub}
+                push={push}
+                settings={settings}
+                wide={true}
+                inWindow={true}
+                windowFocused={settingsWinFocused}
+                onClose={() => settingsOpen.set(false)}
+                onRules={() => { settingsOpen.set(false); Window.get("main")?.focus(); openRules(true); }}
+                onConnection={props.onConnection}
+                onDisconnect={() => { settingsOpen.set(false); props.onDisconnect(); }}
+                onMachine={(host) => { settingsOpen.set(false); Window.get("main")?.focus(); nav.push({ name: "host", host }); }}
+              />
+            </If>
+            <SettingsToast state={settings.toast} />
+          </View>
+        </Window>
+      </If>
+
+      <MediaViewer />
       <HelpSheet open={help()} onClose={() => help.set(false)} />
       <If when={dropping()}>
         {(files) => <DropTarget files={files()} />}
@@ -8501,7 +9187,7 @@ function DropTarget(props: { files: string[] }) {
  * The settings editors' dialog (keys, MCP servers, commands): one frame for all of them. A floating card with a soft
  * drop instead of a hard edge, the title (and what it edits, `subtitle`) in the header without a rule under it, and
  * the footer's actions: a destructive one (`danger`) on the leading side, as quiet text, Cancel and the main action
- * on the trailing side.
+ * on the trailing side. On iOS it is the system's sheet (`FormSheet`).
  */
 function FormDialog(props: {
   testID: string;
@@ -8512,13 +9198,38 @@ function FormDialog(props: {
   mono?: boolean;
   width?: number;
   onClose: () => void;
-  footer: JSX.Element;
+  /** The main action. Cancel stands before it; on iOS it is the one in the sheet's bar. */
+  action: FormSheetAction;
+  /** Why it was not saved: after the fields, or in the sheet under its bar, where the keyboard does not cover it. */
+  note?: string;
+  /** Defaults to `<form>-note`. */
+  noteTestID?: string;
+  /** What else the form does (delete it, fill it in): the footer's leading side, or under the fields in the sheet. */
+  aside?: JSX.Element;
+  /** Small footer buttons. */
+  small?: boolean;
   /** The body scrolls when it outgrows the window (the MCP server form). */
   scroll?: boolean;
   children: JSX.Element;
 }) {
   dialogLayer(() => props.open, () => props.onClose(), true);
-  const body = <View style={{ gap: 18, paddingHorizontal: 24, paddingTop: 18, paddingBottom: 4 }}>{props.children}</View>;
+  const cancelID = props.testID.replace(/-editor$/, "-cancel");
+  const noteID = props.noteTestID ?? props.testID.replace(/-editor$/, "-note");
+  if (usesFormSheet) return (
+    <FormSheet full testID={props.testID} open={props.open} title={props.title} action={props.action} onClose={props.onClose}
+      closeLabel={L("Close", "关闭")} closeTestID={cancelID} note={props.note} noteTestID={noteID}>
+      <If when={props.subtitle}>
+        <Text testID={`${props.testID}-subtitle`} style={{ fontSize: 14, lineHeight: 20, color: colors.muted, ...(props.mono ? { fontFamily: MONO } : {}) }}>{props.subtitle}</Text>
+      </If>
+      {props.children}
+      {props.aside}
+    </FormSheet>
+  );
+  const buttonSize = () => (props.small ? "sm" : undefined);
+  const body = <View style={{ gap: 18, paddingHorizontal: 24, paddingTop: 18, paddingBottom: 4 }}>
+    {props.children}
+    <If when={props.note}><Text testID={noteID} style={{ fontSize: 13, color: colors.danger }}>{props.note}</Text></If>
+  </View>;
   return (
     <Dialog
       testID={props.testID}
@@ -8549,15 +9260,17 @@ function FormDialog(props: {
               <Text testID={`${props.testID}-subtitle`} style={{ fontSize: props.mono ? 12.5 : font.xs + 1, lineHeight: leading.xs + 2, color: colors.muted, numberOfLines: 2, ...(props.mono ? { fontFamily: MONO } : {}) }}>{props.subtitle}</Text>
             </If>
           </View>
-          <IconButton icon="close" size="sm" label={L("Close", "关闭")} shortcut="Esc" onPress={props.onClose} />
+          <CloseButton label={L("Close", "关闭")} shortcut="Esc" onPress={props.onClose} />
         </View>
         <If when={props.scroll} else={body}>
-          {/* The body fades out under the title and over the actions, which no hairline parts from it. */}
-          <View style={{ flexShrink: 1, minHeight: 0, maskImage: fadeTop() }}>
-            <Scroll style={{ flexShrink: 1, maskImage: fadeBottom() }}><View style={{ paddingBottom: EDGE_FADE }}>{body}</View></Scroll>
-          </View>
+          <Scroll fadingEdgeLength={LIST_FADE} style={{ flexShrink: 1, minHeight: 0 }}>{body}</Scroll>
         </If>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 24, paddingTop: 22, paddingBottom: 20 }}>{props.footer}</View>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 24, paddingTop: 22, paddingBottom: 20 }}>
+          {props.aside}
+          <View style={{ flex: 1 }} />
+          <Button size={buttonSize()} pill={props.small} label={L("Cancel", "取消")} variant="ghost" onPress={props.onClose} testID={cancelID} />
+          <Button size={buttonSize()} pill={props.small} label={props.action.label} variant="primary" disabled={props.action.disabled} onPress={props.action.onPress} testID={props.action.testID} />
+        </View>
       </View>
     </Dialog>
   );
@@ -8901,13 +9614,15 @@ function App() {
     // folded sidebar alike, so they also sit inside the chat card's corner when it is folded; centred on the header
     // row (26 pt down).
     currentWindow().set({ title: "Noop", titleBar: { style: "hidden", height: size.bar, ...(platform.os === "macos" ? { controlsOffset: { x: 20, y: 19 } } : {}) } });
-    // The window's background is the system's material (`nsh.json` `window.backdrop`, which Windows needs when the
-    // window is made): macOS's sidebar material and Windows 11's Acrylic, what is behind the window blurred through it
-    // (Mica only tints the window with the wallpaper).
-    if (windowMaterial) currentWindow().set({ backdrop: platform.os === "windows" ? "popover" : "sidebar" });
+    // Windows 11: the window's background is Acrylic, what is behind the window blurred through it (Mica only tints the
+    // window with the wallpaper); `nsh.json` `window.backdrop` asks for a material, which Windows needs when the window is
+    // made. macOS drops it: the root's opaque fill hides it, yet the window server blurs every window behind this one
+    // for it on each frame, which halves the frame rate of a scroll.
+    if (windowMaterial) currentWindow().set({ backdrop: platform.os === "windows" ? "popover" : "none" });
     keepMainWindow();
   }
   Scrollbar.setTheme(scrollbarTheme);
+  followLang();
   watchUpdates();
   const trayChat = signal<TrayChat | null>(null);
   setupTray(trayChat);
@@ -8931,8 +9646,9 @@ function App() {
   // Analytics: a screen view per page (login, chat, a task...), flushed in batches and when the app goes to the background.
   useNsMetry(nsmetry);
   useScreenTracking(nsmetry, () => (!ready() ? null : config() ? chatScreen() : "/login"));
-  loadConfig().then((r) => {
+  loadConfig().then(async (r) => {
     openRef = r.ref;
+    parkedRealUrl.set((await Storage.getItem(REAL.url)) || null);
     config.set(r.config);
     url.set(r.config?.url ?? r.suggested);
     served.set(r.served);
@@ -8953,6 +9669,8 @@ function App() {
     await Storage.removeItem(KEYS.token);
     await Storage.removeItem(REAL.url);
     await Storage.removeItem(REAL.token);
+    await Storage.removeItem(REAL.email);
+    parkedRealUrl.set(null);
     email.set((await Storage.getItem(KEYS.email)) ?? untracked(email));
     notice.set(message);
     config.set(null);

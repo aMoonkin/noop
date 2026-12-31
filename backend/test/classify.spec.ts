@@ -106,6 +106,21 @@ test("a network Anthropic refuses is neither a login nor a quota problem", () =>
   const dropped = "API Error: Connection dropped (ECONNRESET). A VPN, firewall, or security software can cause this. Check those or switch networks, then try again.\n[exit 1] SessionEnd hook [node x.mjs SessionEnd] failed: Hook cancelled";
   expect(failureKind("agent returned no result block", dropped)).toBe("gateway");
   expect(failureKind("agent returned no result block", "git fetch: ECONNRESET\n[exit 1] boom")).toBe("tooling"); // only the model API's own drop counts
+  // Codex when OpenAI has no room for the model (T-0539): it gives up after its own reconnects
+  const full = "ERROR: Reconnecting... 5/5\nERROR: Selected model is at capacity. Please try a different model.\n";
+  expect(failureKind("agent returned no result block", `[exit 1] ${full}`)).toBe("gateway");
+  expect(failureKind("agent returned no result block", "[exit 1] ERROR: Selected model is at capacity. Please try a different model.")).toBe("gateway");
+  expect(failureKind("agent returned no result block", "notes: 'Selected model is at capacity' was seen\n[exit 1] boom")).toBe("tooling"); // only Codex's own error line counts
+});
+
+test("a proxy answering for Anthropic is the network too", () => {
+  // Claude Code's start-up settings fetch hit a corporate proxy: every planner call died with this for the last 12 of
+  // 30 silent hours (2026-12-27/28) and, not being recognised, never reached the owner as a network problem.
+  const out = "Claude Code couldn't load your organization's settings: the reply came from a network proxy, not Anthropic"
+    + " (HTTP 403, no request id). Ask IT to allow HTTPS to api.anthropic.com/api/claude_code/settings, then retry.";
+  expect(networkBlocked(out)).toBe(true);
+  expect(classify(out)).toBeNull();
+  expect(failureKind("agent returned no result block", out)).toBe("network");
 });
 
 test("a ChatGPT web-page 403 is the network, not the medic", () => {

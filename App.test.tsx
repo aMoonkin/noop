@@ -1,9 +1,13 @@
+import { createDemoHub } from "./src/state/demo";
+import type { PrSnapshot } from "./src/state/prs";
 import { describe, expect, open, test } from "nsh/test";
 import { URL as ParsedURL } from "url";
 
 const URL = "http://hub.test:8787";
 // most tests start with the Channels section open; the fold tests clear "hub.channelsOpen"
 const STORAGE = { "hub.url": URL, "hub.token": "tok", "hub.channelsOpen": "1" };
+/** A small picture, with its width written down: a headless run loads no images, so it has no other. */
+const dot = (alt: string) => `<img width="200" alt="${alt}" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAEUlEQVR42mM4YWODFTFQTwIA4k0oAUZvm1sAAAAASUVORK5CYII=">`;
 const ts = (min: number) => new Date(Date.now() - (60 - min) * 60000).toISOString();
 
 const events = [
@@ -560,6 +564,34 @@ describe("channel", () => {
     expect(app.shows("id:task-chip-T-0005 >> nth=2")).toBe(false);
   });
 
+  test("a task page's box on a phone keeps its text level with the send button", async () => {
+    const app = await open("./App.tsx", { storage: STORAGE, network: {
+      ...hub([]),
+      [`GET ${URL}/api/tasks/get?*`]: { body: { id: "T-0005", title: "修复登录页", agent: "dev", state: "done", created: ts(1), request: "请修复登录页", runs: [] } },
+    }, width: 390, height: 844, platform: "ios" });
+    await app.press("text:T-0005 >> nth=0");
+    await app.waitFor("id:task-composer");
+    const middle = (id: string) => { const b = app.layout(id)!; return b.y + b.height / 2; };
+    expect(middle("id:task-composer")).toBe(middle("id:task-send"));
+    expect(middle("id:task-composer")).toBe(middle("id:task-composer-box"));
+  });
+
+  test("with the keyboard up, a task page ends above it: its head stays in reach", async () => {
+    const app = await open("./App.tsx", { storage: STORAGE, network: {
+      ...hub([]),
+      [`GET ${URL}/api/tasks/get?*`]: { body: { id: "T-0005", title: "修复登录页", agent: "dev", state: "done", created: ts(1), request: "请修复登录页", runs: [] } },
+    }, width: 390, height: 844, platform: "ios" });
+    await app.press("text:T-0005 >> nth=0");
+    await app.waitFor("id:task-composer");
+    const head = app.layout("id:task-head")!.y;
+    await app.type("id:task-composer", "a");
+    await app.setKeyboardHeight(336);
+    const bottom = (id: string) => { const b = app.layout(id)!; return b.y + b.height; };
+    await app.waitUntil(() => bottom("id:task-composer-box") <= 844 - 336);
+    expect(bottom("id:task-page")).toBeLessThanOrEqual(844 - 336);
+    expect(app.layout("id:task-head")!.y).toBe(head);
+  });
+
   test("a task page is its conversation: what was said about it, and a box that adds to it", async () => {
     const posts: { text: string; reply_to?: string }[] = [];
     const said = [
@@ -579,10 +611,8 @@ describe("channel", () => {
     expect(app.shows("text:请修复登录页在手机上的布局")).toBe(true);
     expect(app.shows("text:登录页在手机上也看一下")).toBe(true);
     expect(app.shows("text:手机上也正常，截图附上")).toBe(true);
-    // bottom-aligned like the main chat: a short conversation sits on the box, not under the page's bar
-    const last = app.layout("text:手机上也正常，截图附上")!;
-    const box = app.layout("id:task-composer")!;
-    expect(box.y - (last.y + last.height)).toBeLessThan(120);
+    // task header stays cleanly anchored at the top of the page (never drops into empty space)
+    expect(app.layout("id:task-head")!.y).toBeLessThan(180);
     if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/task-page.png`);
     await app.type("id:task-composer", "再看下 iPad");
     await app.press("id:task-send");
@@ -594,17 +624,14 @@ describe("channel", () => {
     await app.waitFor("text:再看下 iPad");
   });
 
-  test("a short task conversation sits on the box, bottom-aligned like the main chat", async () => {
+  test("a short task keeps its header anchored at the top of the page", async () => {
     const app = await open("./App.tsx", { storage: STORAGE, network: {
       ...hub([], []),
       [`GET ${URL}/api/tasks/get?*`]: { body: { id: "T-0007", title: "截图检查 gallery", agent: "dev", state: "active", created: ts(1), request: "只有一句话的任务", runs: [] } },
     }, width: 1200, height: 800, platform: "macos" });
     await app.press("text:截图检查 gallery");
     await app.waitFor("text:只有一句话的任务");
-    const only = app.layout("text:只有一句话的任务")!;
-    const box = app.layout("id:task-composer")!;
-    expect(box.y - (only.y + only.height)).toBeLessThan(120);
-    expect(app.layout("id:task-head")!.y).toBeGreaterThan(300);
+    expect(app.layout("id:task-head")!.y).toBeLessThan(180);
     if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/task-short.png`);
   });
 
@@ -767,26 +794,21 @@ describe("channel", () => {
     expect(app.value("id:task-composer")).toBe("草稿a");
     await app.press("id:doc-attachment");
     await app.waitUntil(() => app.shows("text:Copy works on every page."));
-    await app.type("id:task-composer", "草稿");
     const draft = app.value("id:task-composer");
     await app.drag("text:Copy works on every page.", { x: 40, y: 0 });
     await app.keyboard.press("c");
     expect(app.value("id:task-composer")).toBe(draft);
   });
 
-  test("on macOS a press on a channel's messages or its report takes the keyboard from the composer", async () => {
-    const chans = [{ slug: "nsh-i18n", name: "NSH i18n", goal: "NSH 多语言", status: "active", created: ts(-900), last_activity: ts(5), stale: false, count: 0, refs: [], items: [] }];
+  test("on macOS a press on the main chat's messages or its report takes the keyboard from the composer", async () => {
     const talk = [
-      { id: "c2", ts: ts(4), from: "lead@primary", kind: "notice", text: "日文已完成 80%，剩下 API 文档", channel: "nsh-i18n" },
-      { id: "c3", ts: ts(5), from: "lead@primary", kind: "notice", text: "日文报告", channel: "nsh-i18n", attachments: ["/media/1762650000000-ja.md"] },
+      { id: "c2", ts: ts(4), from: "lead@primary", kind: "notice", text: "日文已完成 80%，剩下 API 文档" },
+      { id: "c3", ts: ts(5), from: "lead@primary", kind: "notice", text: "日文报告", attachments: ["/media/1762650000000-ja.md"] },
     ];
     const app = await open("./App.tsx", {
       storage: STORAGE, width: 1400, height: 800, platform: "macos",
-      network: { ...hub([], talk), [`GET ${URL}/api/channels`]: { body: { channels: chans } }, [`GET ${URL}/api/channels/feed?*`]: { body: { events: talk } },
-        [`GET ${URL}/media/*`]: { body: "# Japanese\n\nAll strings are translated." } },
+      network: { ...hub([], talk), [`GET ${URL}/media/*`]: { body: "# Japanese\n\nAll strings are translated." } },
     });
-    await app.waitFor("id:side-channel-nsh-i18n");
-    await app.press("id:side-channel-nsh-i18n");
     await app.waitFor("text:日文已完成 80%，剩下 API 文档");
     await app.type("id:composer", "草稿");
     const draft = app.value("id:composer");
@@ -796,7 +818,6 @@ describe("channel", () => {
     // the report stays closed until the user opens it
     await app.press("id:doc-attachment");
     await app.waitUntil(() => app.shows("text:All strings are translated."));
-    await app.type("id:composer", "草稿");
     const again = app.value("id:composer");
     await app.drag("text:All strings are translated.", { x: 40, y: 0 });
     await app.keyboard.press("y");
@@ -869,6 +890,38 @@ describe("channel", () => {
     await app.press("text:core-api #41");
     await app.press("text:#42");
     expect(app.openedUrls()).toEqual(["https://github.com/acme/core-api/issues/41", "https://github.com/acme/core-api/issues/42"]);
+  });
+
+  test("refs inside fenced code blocks (including CRLF) stay verbatim; refs outside still link", async () => {
+    const thread = [
+      prDecision,
+      {
+        id: "e12", ts: ts(12), from: "lead@linux-box", kind: "notice", ref: "T-0130",
+        text: [
+          "Check #746",
+          "```ts",
+          "// nsh#8625 and #8626",
+          "```",
+          "~~~",
+          "// fixes #747",
+          "~~~",
+          "```txt\r",
+          "#748\r",
+          "```\r",
+          "After CRLF #749",
+        ].join("\n"),
+      },
+    ];
+    const app = await open("./App.tsx", { storage: STORAGE, network: hub([], thread), width: 1200, height: 800, platform: "macos" });
+    await app.waitFor("text:#746");
+    // Refs inside fences stay plain text (rendered, not pressable); refs outside still link.
+    expect(app.shows("text:#748")).toBe(true);
+    let pressedFenceRef = false;
+    try { await app.press("text:#748"); pressedFenceRef = true; } catch {}
+    expect(pressedFenceRef).toBe(false);
+    await app.press("text:#746");
+    await app.press("text:#749");
+    expect(app.openedUrls()).toEqual(["https://github.com/acme/nsh/issues/746", "https://github.com/acme/nsh/issues/749"]);
   });
 
   test("a paragraph links each PR once: the bare URL after its ref is dropped", async () => {
@@ -973,6 +1026,30 @@ describe("channel", () => {
     await app.press("id:side-done-T-0007");
     await app.waitUntil(() => cancels.length === 2);
     expect(cancels[1]).toEqual({ id: "T-0007", done: true });
+  });
+
+  test("ending a task locks its buttons until it ended; refused, they say so and work again", async () => {
+    let calls = 0, answer!: (r: { status?: number; body: unknown }) => void;
+    const app = await open("./App.tsx", {
+      storage: STORAGE, width: 1200, height: 800, platform: "macos",
+      network: { ...hub([]), [`GET ${URL}/api/status`]: { body: { ...status, active: [{ ...status.active[0], state: "active" }] } }, [`POST ${URL}/api/tasks/cancel`]: () => { calls++; return new Promise<{ status?: number; body: unknown }>((ok) => { answer = ok; }); } },
+    });
+    const told: string[] = [];
+    app.onDialog((d) => { told.push(d.title ?? ""); return d.title === "Cancel T-0007?" ? "Cancel task" : "OK"; });
+    await app.waitFor("text:截图检查 gallery >> nth=0");
+    await app.press("text:截图检查 gallery >> nth=0");
+    await app.waitFor("id:cancel-task");
+    await app.press("id:cancel-task");
+    await app.waitUntil(() => calls === 1);
+    await app.waitUntil(() => !app.shows("id:cancel-task"));
+    await app.rightClick("text:截图检查 gallery >> nth=0");
+    await expect(app.press("id:side-cancel-T-0007")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
+    await app.keyboard.press("escape");
+    answer({ status: 503, body: {} });
+    await app.waitFor("id:cancel-task");
+    await app.wait(300);
+    expect(told).toEqual(["Cancel T-0007?", "Could not cancel T-0007"]);
+    expect(calls).toBe(1);
   });
 
   test("Other instructions replies to the item from the composer", async () => {
@@ -1149,94 +1226,15 @@ describe("channel", () => {
     expect(asked.some((u) => u.includes("sort=created"))).toBe(true);
   });
 
-  test("channels: the sidebar lists them with unread counts; a channel shows its goal, items, edit and archive", async () => {
-    const posts: unknown[] = [];
-    const fresh = ts(5);
-    const chans = [
-      { slug: "omamail", name: "Omamail", goal: "omamail 的 PR 与 issue", status: "active", created: ts(-900), last_activity: fresh, stale: false, count: 2,
-        items: [{ id: "T-0700", kind: "task", title: "omamail #460 审查", state: "done", updated: fresh }, { id: "D-0700", kind: "decision", title: "合并 omamail #460 吗？", state: "closed", updated: ts(30), task: "T-0700" }] },
-      { slug: "omasend", name: "Omasend", goal: "omasend", status: "active", created: ts(-20000), last_activity: ts(-20000), stale: true, count: 0, items: [] },
-      { slug: "old-ops", name: "Old ops", goal: "retired", status: "archived", created: ts(-30000), last_activity: ts(-30000), stale: true, count: 0, items: [] },
-    ];
+  test("channels are removed from the sidebar in favor of Pull Requests", async () => {
+    const chans = [{ slug: "omamail", name: "Omamail", goal: "omamail 的 PR 与 issue", status: "active", created: ts(-900), last_activity: ts(5), stale: false, count: 2, items: [] }];
     const app = await open("./App.tsx", {
-      storage: { "hub.url": URL, "hub.token": "tok", "noop.channels.since": ts(-10000) }, width: 1200, height: 800, platform: "macos",
-      network: {
-        ...hub([]),
-        [`GET ${URL}/api/channels`]: { body: { channels: chans } },
-        [`POST ${URL}/api/channels`]: (r: { body?: string | null }) => { posts.push(JSON.parse(r.body!)); return { body: { ok: true } }; },
-      },
-    });
-    // Channels start folded: only the open channel and ones with unread show until the heading opens the section
-    await app.waitFor("id:side-channels");
-    expect(app.shows("id:side-channel-omasend")).toBe(false);
-    await app.press("id:side-channels");
-    await app.waitFor("id:side-channel-omamail");
-    await app.waitFor("Quiet 7d");
-    // archived channels are folded under one row until it is opened
-    expect(app.shows("id:side-channel-old-ops")).toBe(false);
-    await app.press("id:side-channels-archived");
-    await app.waitFor("id:side-channel-old-ops");
-    await app.press("id:side-channels-archived");
-    // the Channels heading folds the list; channels with unread stay visible
-    await app.press("id:side-channels");
-    await app.waitUntil(() => !app.shows("id:side-channel-omasend"));
-    expect(app.shows("id:side-channels-archived")).toBe(false);
-    await app.press("id:side-channels");
-    await app.waitFor("id:side-channel-omasend");
-    await app.press("id:side-channel-omamail");
-    await app.waitFor("omamail 的 PR 与 issue");
-    await app.press("id:channel-edit-goal");
-    await app.waitFor("id:channel-goal-input");
-    await app.type("id:channel-name-input", " 邮件");
-    await app.type("id:channel-goal-input", "，以及发布");
-    await app.press("id:channel-save-goal");
-    await app.waitFor("omamail 的 PR 与 issue，以及发布");
-    await app.waitFor("Omamail 邮件");
-    await app.press("id:channel-archive");
-    await app.waitFor("id:channel-archived");
-    expect(posts).toEqual([{ slug: "omamail", name: "Omamail 邮件", goal: "omamail 的 PR 与 issue，以及发布" }, { slug: "omamail", archived: true }]);
-  });
-
-  test("channels: the open section lists the most recently active few and folds the rest under More", async () => {
-    const chans = Array.from({ length: 12 }, (_, i) => ({ slug: `c${i}`, name: `C${i}`, goal: `goal ${i}`, status: "active", created: ts(-900), last_activity: ts(-i * 10), stale: false, count: 0, refs: [], items: [] }));
-    const app = await open("./App.tsx", {
-      storage: { "hub.url": URL, "hub.token": "tok", "noop.channels.since": ts(100) }, width: 1200, height: 800, platform: "macos",
+      storage: { "hub.url": URL, "hub.token": "tok" }, width: 1200, height: 800, platform: "macos",
       network: { ...hub([]), [`GET ${URL}/api/channels`]: { body: { channels: chans } } },
     });
-    await app.waitFor("id:side-channels");
-    expect(app.shows("id:side-channel-c0")).toBe(false);
-    await app.press("id:side-channels");
-    await app.waitFor("id:side-channel-c7");
-    expect(app.shows("id:side-channel-c8")).toBe(false);
-    await app.press("id:side-channels-more");
-    await app.waitFor("id:side-channel-c11");
-    await app.press("id:side-channels-more");
-    await app.waitUntil(() => !app.shows("id:side-channel-c11"));
-  });
-
-  test("a channel is its own room: messages sent there carry the channel, and its talk stays out of the main chat", async () => {
-    const posts: any[] = [];
-    const chans = [{ slug: "nsh-i18n", name: "NSH i18n", goal: "NSH 多语言", status: "active", created: ts(-900), last_activity: ts(5), stale: false, count: 0, refs: [], items: [] }];
-    const talk = [
-      { id: "c1", ts: ts(3), from: "owner", kind: "owner", text: "日文翻译进度如何？", channel: "nsh-i18n" },
-      { id: "c2", ts: ts(4), from: "lead@primary", kind: "notice", text: "日文已完成 80%，剩下 API 文档", channel: "nsh-i18n" },
-    ];
-    const app = await open("./App.tsx", {
-      storage: STORAGE, width: 1200, height: 800, platform: "macos",
-      network: { ...hub(posts, talk), [`GET ${URL}/api/channels`]: { body: { channels: chans } }, [`GET ${URL}/api/channels/feed?*`]: { body: { events: talk } } },
-    });
-    await app.waitFor("id:composer");
-    expect(app.shows("日文已完成 80%，剩下 API 文档")).toBe(false);
-    await app.waitFor("id:side-channel-nsh-i18n");
-    await app.press("id:side-channel-nsh-i18n");
-    await app.waitFor("日文已完成 80%，剩下 API 文档");
-    await app.type("id:composer", "韩文也一起补上");
-    await app.press("id:send");
-    await app.waitUntil(() => posts.length === 1, { timeout: 10_000 });
-    expect(posts[0]).toMatchObject({ text: "韩文也一起补上", channel: "nsh-i18n" });
-    await app.waitFor("韩文也一起补上");
-    await app.press("text:Channel");
-    await app.waitUntil(() => !app.shows("韩文也一起补上"));
+    await app.waitFor("id:sidebar-prs");
+    expect(app.shows("id:side-channels")).toBe(false);
+    expect(app.shows("id:side-channel-omamail")).toBe(false);
   });
 
   test("a dropped connection stays quiet until reconnecting keeps failing", async () => {
@@ -1253,7 +1251,8 @@ describe("channel", () => {
       network: { ...hub([]), [`GET ${URL}/api/status`]: { body: { ...status, recent: [nohost, ...status.recent] } } },
     });
     await app.waitFor("id:side-queued");
-    await app.waitFor("Waiting for Windows machine"); // 排队 starts open
+    await app.press("id:side-queued");
+    await app.waitFor("Waiting for Windows machine");
     await app.press("label:T-0097 · Waiting for a machine");
     await app.waitFor("id:task-nohost");
     expect(app.shows("id:cancel-task")).toBe(true);
@@ -1266,6 +1265,8 @@ describe("channel", () => {
       storage: STORAGE, width: 1200, height: 800, platform: "macos",
       network: { ...hub([]), [`GET ${URL}/api/status`]: { body: { ...status, recent: [parked, ...status.recent] } } },
     });
+    await app.waitFor("id:side-queued");
+    await app.press("id:side-queued");
     await app.waitFor("Waiting");
     await app.press("label:T-0236 · Waiting on external result");
     await app.waitFor("id:cancel-task");
@@ -1670,6 +1671,36 @@ describe("images", () => {
     await app.waitUntil(() => !app.shows("id:task-composer"));
   });
 
+  test("an image in a message's Markdown opens the same viewer", async () => {
+    const said = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: `改好了：\n\n${dot("对比图")}` };
+    const app = await open("./App.tsx", { ...desk, network: { ...hub([], [said]) } });
+    await app.waitFor("id:markdown-image");
+    await app.press("id:markdown-image");
+    await app.waitFor("id:image-viewer");
+    expect(app.shows("id:media-copy")).toBe(true);
+    await app.press("id:media-close");
+    await app.waitFor("id:image-viewer", { state: "gone" });
+  });
+
+  test("a pull request's screenshots open in the viewer; Escape closes it and not the zoomed pull request", async () => {
+    const prs = (await createDemoHub({ pace: 0 }).handle("GET", "/api/prs")).data as PrSnapshot;
+    const items = prs.items.map((p) => ({ ...p, body: `| Before | After |\n|---|---|\n| ${dot("before")} | ${dot("after")} |` }));
+    const app = await open("./App.tsx", { ...desk, network: { ...hub([]), [`GET ${URL}/api/prs`]: { body: { ...prs, items } }, [`POST ${URL}/api/prs/detail`]: { status: 404, body: {} } } });
+    await app.waitFor("id:sidebar-prs");
+    await app.press("id:sidebar-prs");
+    await app.waitFor("id:pr-detail-zoom");
+    await app.press("id:pr-detail-zoom");
+    await app.waitUntil(() => !app.shows("id:prs-list-column"));
+    await app.press("id:markdown-image >> nth=0");
+    await app.waitFor("id:image-viewer");
+    // the page's own shortcuts stand back: no merge from under a picture
+    await app.keyboard.press("alt+1");
+    expect(app.shows("id:pr-merge-confirm")).toBe(false);
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:image-viewer", { state: "gone" });
+    expect(app.shows("id:prs-list-column")).toBe(false);
+  });
+
   test("Escape closes the full-size viewer before it cancels a pending reply", async () => {
     const shot = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png"] };
     const app = await open("./App.tsx", { ...desk, network: { ...hub([], [shot]) } });
@@ -1743,6 +1774,36 @@ describe("images", () => {
     await app.waitUntil(() => !app.shows("id:doc-reader"));
     expect(app.shows("id:composer")).toBe(true);
   });
+
+  for (const platform of ["macos", "linux"] as const) {
+    test(`a report opened with the mouse shows no focus ring on its toolbar until Tab (${platform})`, async () => {
+      const report = { id: "r1", ts: ts(8), from: "lead@mac", kind: "notice", text: "推送通知梳理完成", attachments: ["/media/1762650000000-push-notifications.md"] };
+      const app = await open("./App.tsx", {
+        ...desk, platform,
+        network: { ...hub([], [report]), [`GET ${URL}/media/*`]: { body: "# T-9170 Push notifications" } },
+      });
+      const ringed = () => ["zoom-out", "zoom-in", "download", "expand", "close"].filter((id) => app.viewStyle(`id:doc-${id}`)?.borderColors?.some((c) => !c.endsWith("00")));
+      await app.waitFor("id:doc-attachment");
+      await app.type("id:composer", "草稿");
+      await app.press("id:doc-attachment");
+      await app.waitUntil(() => app.shows("text:T-9170 Push notifications"));
+      expect(ringed()).toEqual([]);
+      // keys that move no focus light nothing up, and what is typed does not reach the composer behind the dialog
+      await app.keyboard.press("ArrowDown");
+      await app.keyboard.press("a");
+      expect(ringed()).toEqual([]);
+      expect(app.value("id:composer")).toBe("草稿");
+      // a press on a button is the pointer's focus: no ring either
+      await app.press("id:doc-zoom-in");
+      await app.waitUntil(() => app.shows("text:113%"));
+      expect(ringed()).toEqual([]);
+      await app.keyboard.press("Tab");
+      await app.waitUntil(() => ringed().length === 1);
+      await app.keyboard.press("Escape");
+      await app.waitUntil(() => !app.shows("id:doc-reader"));
+      expect(app.value("id:composer")).toBe("草稿");
+    });
+  }
 
   test("the Reports page under the main chat lists every report, shows the newest and switches between them", async () => {
     const old = { id: "r0", ts: new Date(Date.now() - 8 * 86_400_000).toISOString(), from: "lead@mac", kind: "notice", text: "旧报告", attachments: ["/media/1762000000000-stale.md"] };
@@ -2060,25 +2121,22 @@ describe("images", () => {
     expect(gap()).toBe(held);
   });
 
-  test("in a channel a pasted image sends there without leaving the reading place", async () => {
-    const chans = [{ slug: "nsh-i18n", name: "NSH i18n", goal: "NSH 多语言", status: "active", created: ts(-900), last_activity: ts(60), stale: false, count: 0, refs: [], items: [] }];
-    const talk = Array.from({ length: 60 }, (_, i) => ({ id: `c${i}`, ts: ts(i), from: "lead@primary", kind: "notice", text: `Channel line ${i}\n${"Some longer content. ".repeat(6)}`, channel: "nsh-i18n" }));
-    const posts: { text: string; attachments?: string[]; channel?: string }[] = [];
+  test("a pasted image sends without leaving the reading place", async () => {
+    const talk = Array.from({ length: 60 }, (_, i) => ({ id: `c${i}`, ts: ts(i), from: "lead@primary", kind: "notice", text: `Timeline line ${i}\n${"Some longer content. ".repeat(6)}` }));
+    const posts: { text: string; attachments?: string[] }[] = [];
     const uploads: string[] = [];
-    const app = await open("./App.tsx", { ...desk, network: { ...withUploads(posts, uploads), [`GET ${URL}/api/channels`]: { body: { channels: chans } }, [`GET ${URL}/api/channels/feed?*`]: { body: { events: talk } } } });
-    await app.waitFor("id:side-channel-nsh-i18n");
-    await app.press("id:side-channel-nsh-i18n");
-    await app.waitFor("text:/Channel line 59/");
+    const app = await open("./App.tsx", { ...desk, network: { ...withUploads(posts, uploads), [`GET ${URL}/api/feed`]: { body: { events: talk } } } });
+    await app.waitFor("text:/Timeline line 59/");
     await app.scroll("id:timeline", -3000);
-    await app.waitUntil(() => !app.shows("text:/Channel line 59/"));
+    await app.waitUntil(() => !app.shows("text:/Timeline line 59/"));
     await app.paste("id:composer", { files: [here("assets/icon/icon.png")] });
     await app.waitFor("id:attachment");
     await app.type("id:composer", "see this");
     await app.submit("id:composer");
     await app.waitFor("id:send-status >> text:Sent", { timeout: 1000 });
-    expect(app.shows("text:/Channel line 59/")).toBe(false);
+    expect(app.shows("text:/Timeline line 59/")).toBe(false);
     await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
-    expect(posts[0]).toMatchObject({ text: "see this", channel: "nsh-i18n", attachments: ["/media/shot-1.png"] });
+    expect(posts[0]).toMatchObject({ text: "see this", attachments: ["/media/shot-1.png"] });
   });
 
   test("an image file dropped anywhere on the window attaches", async () => {
@@ -2245,10 +2303,10 @@ describe("keyboard", () => {
     const app = await open("./App.tsx", { ...desk, network: { ...hub([]), [`GET ${URL}/api/settings`]: { status: 500 } } });
     await app.waitFor("id:composer");
     await app.keyboard.press("mod+,");
-    await app.waitFor("Team settings");
-    // Escape pops back to the channel, one page at a time.
+    await app.waitFor("id:settings-window");
+    // Escape closes the Settings window.
     await app.keyboard.press("escape");
-    await app.waitUntil(() => !app.shows("Team settings"));
+    await app.waitUntil(() => !app.shows("id:settings-window"));
     expect(app.shows("Channel")).toBe(true);
   });
 });
@@ -2309,7 +2367,7 @@ describe("team settings", () => {
       { host: { max_parallel: 5 } },
     ]);
     await app.waitFor("text:5");
-    await app.press("label:Back to Channel");
+    await app.keyboard.press("escape");
     await app.waitFor("id:composer");
   });
 
@@ -2361,9 +2419,167 @@ describe("team settings", () => {
     await app.waitFor("id:tags-row-mini");
     await app.type("id:tags-mini", "Android, windows-vm");
     expect(puts).toEqual([]); // typing stays a draft
-    await app.press("id:tags-save");
+    await app.press("id:tags-mini-save");
     await app.waitUntil(() => puts.length === 1);
     expect(puts).toEqual([{ fleet: { host_tags: { mini: ["android", "windows-vm"] } } }]);
+  });
+
+  /** A hub whose settings saves can be refused or held back, and whose view merges what was saved, as the Worker's does. */
+  function tagHub(gate: { fail?: boolean; hold?: Promise<void> }, puts: any[]) {
+    const deep = (a: any, b: any): any => { const o = { ...a }; for (const [k, v] of Object.entries(b ?? {})) o[k] = v && typeof v === "object" && !Array.isArray(v) ? deep(o[k] ?? {}, v) : v; return o; };
+    let view: any = { current: {}, effective: { agents: [], autonomy: "onboarding", routines: [], max_parallel: 2,
+      slack: { state: "off", received: 0, replied: 0, rules: { enabled: false, channels: [], daily_limit: 10, signature: "" } },
+      hosts: [{ host: "mini", priority: 0, primary: true, tags: ["ios"], caps: ["os:macos", "ios"] }, { host: "box", priority: 0, tags: ["bench"], caps: ["os:linux", "bench"] }] }, options: { clis: [], autonomy: [] } };
+    return {
+      ...hub([]),
+      [`GET ${URL}/api/settings`]: () => ({ body: view }),
+      [`PUT ${URL}/api/settings`]: async (r: { body?: string | null }) => {
+        const patch = JSON.parse(r.body!);
+        puts.push(patch);
+        if (gate.hold) await gate.hold;
+        if (gate.fail) return { status: 502, body: {} };
+        view = { ...view, current: deep(view.current, patch) };
+        return { body: view };
+      },
+    };
+  }
+  const openParallel = async (app: any) => {
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-parallel");
+    await app.waitFor("id:tags-row-mini");
+  };
+
+  test("a refused save keeps the machine tags and priority that were typed", async () => {
+    const gate: { fail?: boolean } = { fail: true }, puts: any[] = [];
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 900, platform: "macos", network: tagHub(gate, puts) });
+    await openParallel(app);
+    await app.type("id:tags-mini", ", gpu");
+    await app.press("id:tags-mini-save");
+    await app.waitFor("id:settings-toast-failed"); // said where the eye is, not only at the top of the page
+    expect(app.value("id:tags-mini")).toBe("ios, gpu");
+    await app.press("label:Dismiss");
+    await app.waitUntil(() => !app.shows("id:settings-toast-failed"));
+    await app.press("id:priority-mini-inc");
+    await app.press("id:priority-save");
+    await app.waitUntil(() => puts.length === 2);
+    await app.waitFor("id:settings-toast-failed");
+    await app.press("label:Dismiss");
+    await app.waitUntil(() => !app.shows("id:settings-toast-failed"));
+    await app.waitFor("id:priority-save"); // still there to press again
+    gate.fail = false;
+    await app.press("id:tags-mini-save");
+    await app.waitUntil(() => !app.shows("id:tags-mini-save"));
+    expect(app.value("id:tags-mini")).toBe("ios, gpu");
+    await app.press("id:priority-save");
+    await app.waitUntil(() => !app.shows("id:priority-save"));
+    expect(puts.slice(2)).toEqual([{ fleet: { host_tags: { mini: ["ios", "gpu"] } } }, { fleet: { host_priority: { mini: 1 } } }]);
+  });
+
+  test("tags typed while another machine's save is under way are kept", async () => {
+    let release!: () => void;
+    const gate = { hold: new Promise<void>((r) => (release = r)) }, puts: any[] = [];
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 900, platform: "macos", network: tagHub(gate, puts) });
+    await openParallel(app);
+    await app.type("id:tags-mini", ", gpu");
+    await app.press("id:tags-mini-save");
+    await app.waitUntil(() => puts.length === 1);
+    await app.type("id:tags-box", ", docker");
+    await app.type("id:tags-mini", ", mac"); // even in the field being saved
+    release();
+    await app.waitFor("id:settings-toast-ok");
+    expect(app.value("id:tags-box")).toBe("bench, docker");
+    expect(app.value("id:tags-mini")).toBe("ios, gpu, mac");
+    expect(app.shows("id:tags-box-save")).toBe(true);
+  });
+
+  test("unsaved settings survive another tab and closing the window", async () => {
+    const puts: any[] = [];
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 900, platform: "macos", network: tagHub({}, puts) });
+    await openParallel(app);
+    await app.type("id:tags-mini", ", gpu");
+    await app.press("id:settings-tab-slack");
+    await app.type("id:slack-signature", "Sent by my assistant");
+    await app.press("id:settings-tab-commands");
+    await app.press("id:command-new");
+    await app.type("id:command-text", "Summarize today");
+    await app.press("id:settings-tab-parallel");
+    expect(app.value("id:tags-mini")).toBe("ios, gpu");
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => !app.shows("id:tags-mini"));
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.waitFor("id:tags-mini");
+    expect(app.value("id:tags-mini")).toBe("ios, gpu");
+    await app.press("id:settings-tab-slack");
+    expect(app.value("id:slack-signature")).toBe("Sent by my assistant");
+    await app.press("id:settings-tab-commands");
+    expect(app.value("id:command-text")).toBe("Summarize today");
+    expect(puts).toEqual([]);
+    // Discard puts the saved value back
+    await app.press("id:settings-tab-parallel");
+    await app.press("id:tags-mini-discard");
+    expect(app.value("id:tags-mini")).toBe("ios");
+  });
+
+  test("an edit put back by hand is not saved over a later change", async () => {
+    const puts: any[] = [];
+    const net = tagHub({}, puts) as any;
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 900, platform: "macos", network: net });
+    await openParallel(app);
+    await app.press("id:priority-mini-inc");
+    await app.press("id:priority-mini-dec");
+    await app.waitUntil(() => !app.shows("id:priority-save"));
+    // another device sets it to 5; this app reads it the next time settings open
+    net[`PUT ${URL}/api/settings`]({ body: JSON.stringify({ fleet: { host_priority: { mini: 5 } } }) });
+    puts.length = 0;
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => !app.shows("id:tags-mini"));
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.waitUntil(() => app.value("id:priority-mini") === "5");
+    await app.press("id:priority-box-inc");
+    await app.press("id:priority-save");
+    await app.waitUntil(() => puts.length === 1);
+    expect(puts).toEqual([{ fleet: { host_priority: { box: 1 } } }]);
+  });
+
+  test("a refused save leaves an editor open with what was typed", async () => {
+    const gate: { fail?: boolean } = { fail: true }, puts: any[] = [];
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 900, platform: "macos", network: tagHub(gate, puts) });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-commands");
+    await app.press("id:command-new");
+    await app.type("id:command-name", "weekly");
+    await app.type("id:command-text", "Sum up the week");
+    await app.press("id:command-save");
+    await app.waitFor("id:command-note");
+    expect(app.value("id:command-text")).toBe("Sum up the week");
+    await app.press("id:settings-tab-mcp");
+    await app.press("id:mcp-new");
+    await app.type("id:mcp-name", "github");
+    await app.type("id:mcp-command", "npx server-github");
+    await app.press("id:mcp-save");
+    await app.waitFor("id:mcp-note");
+    expect(app.value("id:mcp-command")).toBe("npx server-github");
+    await app.keyboard.press("escape");
+    await app.press("id:settings-tab-slack");
+    await app.press("id:slack-channel-add");
+    await app.type("id:slack-channel-entry", "C0123ABCD");
+    await app.press("id:slack-channel-confirm");
+    await app.waitUntil(() => puts.length === 3);
+    await app.waitFor("id:settings-toast-failed");
+    expect(app.value("id:slack-channel-entry")).toBe("C0123ABCD");
+    gate.fail = false;
+    await app.press("id:slack-channel-confirm");
+    await app.waitUntil(() => !app.shows("id:slack-channel-editor"));
+    await app.type("id:slack-signature", "Mine");
+    gate.fail = true;
+    await app.press("id:slack-save");
+    await app.waitUntil(() => puts.length === 5);
+    await app.waitFor("id:settings-toast-failed");
+    expect(app.value("id:slack-signature")).toBe("Mine");
   });
 
   test("picks how long images are kept", async () => {
@@ -2819,6 +3035,17 @@ describe("phones", () => {
   });
 
   for (const platform of ["ios", "android"] as const) {
+    test(`${platform}: the settings page and its header take one theme color, in both appearances`, async () => {
+      const app = await open("./App.tsx", { storage: { ...STORAGE, "hub.notifyAsked": "1" }, width: 390, height: 844, platform, network: settingsServer([]) });
+      await app.waitFor("id:composer");
+      await app.press("id:settings-top");
+      await app.waitFor("id:phone-settings");
+      for (const [scheme, page] of [["dark", "#0a0c10ff"], ["light", "#f2f4f7ff"]] as const) {
+        await app.setColorScheme(scheme);
+        await app.waitUntil(() => app.viewStyle("id:grouped-page")?.backgroundColor === page);
+        expect(app.viewStyle("id:page-team")?.backgroundColor).toBe(page);
+      }
+    });
     test(`${platform}: settings is an index whose rows push section pages; back returns to the channel`, async () => {
       const puts: unknown[] = [];
       const app = await open("./App.tsx", { storage: { ...STORAGE, "hub.notifyAsked": "1" }, width: 390, height: 844, platform, network: settingsServer(puts) });
@@ -3561,7 +3788,7 @@ describe("commands", () => {
     await app.press("id:slack-check-summary");
     await app.waitFor("id:slack-check-item-app_token");
     // the signature: Noop's own by default, previewed as the muted line under a reply
-    await app.waitFor("text:🤖 Noop (lead) · Opus 5.5 acting for @you");
+    await app.waitFor("text:🤖 Noop (lead) · Opus 5.6 acting for @you");
     await app.type("id:slack-signature", "Sent by my assistant");
     await app.waitFor("text:Sent by my assistant");
     await app.press("id:slack-save");
@@ -3786,6 +4013,18 @@ describe("commands", () => {
     await app.waitUntil(() => sent.length === 1);
     expect(sent[0]).toEqual({ entries: ["203.0.113.7", "192.220.47.149"], force: false });
     await app.waitUntil(() => app.count("id:allow-row-198.51.100.0/24") === 0);
+    // an edit left unsaved survives the window closing, and does not undo what another device added meanwhile
+    await app.press("id:allow-remove-192.220.47.149");
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => !app.shows("id:allow-add"));
+    live = [...live, "2001:db8::/64"];
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.waitFor("id:allow-row-2001:db8::/64");
+    await app.press("id:allow-save");
+    await app.waitUntil(() => sent.length === 2);
+    expect(sent[1].entries).toEqual(["203.0.113.7", "2001:db8::/64"]);
+    await app.waitUntil(() => !app.shows("id:allow-save"));
     // removing this device's own entry is refused by the server, and the reason stays on screen
     await app.press("id:allow-remove-203.0.113.7");
     await app.press("id:allow-save");
@@ -3795,36 +4034,15 @@ describe("commands", () => {
 });
 
 
-test("channels share per-message read state with main chat, and Menu can mark all as read", async () => {
-  const older = { id: "shared-old", ts: ts(59), from: "agent", kind: "notice", text: "Shared channel result", ref: "T-0700" };
-  const c = { slug: "omamail", name: "Omamail", goal: "Mail quality", status: "active", created: ts(-900), last_activity: older.ts, stale: false, count: 1,
-    items: [{ id: "T-0700", kind: "task", title: "Review mail", state: "done", updated: older.ts }] };
+test("Menu can mark all unread main chat messages as read", async () => {
   const later: unknown[] = [];
   const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "linux", network: {
     ...hub([]),
     [`GET ${URL}/api/feed?*`]: () => ({ body: { events: later.splice(0) } }),
-    [`GET ${URL}/api/channels`]: { body: { channels: [c, { ...c, slug: "mail-perf", name: "Mail performance" }] } },
-    [`GET ${URL}/api/tasks/get?*`]: { body: { id: "T-0700", title: "Review mail", agent: "lead", state: "done", request: "Review mail", runs: [], steps: [], events: [older] } },
-    [`GET ${URL}/api/channels/feed?*`]: { body: { events: [older, { id: "step", ts: ts(-299), from: "agent", kind: "notice", text: "Running cargo test", ref: "T-0700", thread: true }, { id: "ack", ts: ts(-298), from: "hub", kind: "notice", text: "收到 D-1", ref: "T-0700" }] } },
   } });
-  // The main chat reads everything at or above its newest row on screen, so the result arrives while a machine page is open.
   await app.waitFor("Channel");
   await app.press("label:Load 42% · Disk 120 GB free · 1 running");
   await app.waitFor("Machine linux-box");
-  later.push(older);
-  await app.waitFor("id:side-channel-unread-omamail", { timeout: 10000 });
-  await app.waitFor("id:side-channel-unread-mail-perf");
-  await app.press("id:side-channel-omamail");
-  await app.waitFor("text:Shared channel result");
-  expect(app.shows("text:Running cargo test")).toBe(false); // task-thread steps stay on the task page
-  expect(app.shows("text:收到 D-1")).toBe(false);
-  await app.waitUntil(() => {
-    const raw = app.storage()[`hub.read:${URL}`];
-    return !!raw && JSON.parse(raw).ids.includes("shared-old");
-  });
-  expect(app.shows("id:side-channel-unread-omamail")).toBe(false);
-  expect(app.shows("id:side-channel-unread-mail-perf")).toBe(false);
-  // a main-chat result arriving while the channel is open stays unread, for Mark all as read to clear
   later.push({ id: "main-new", ts: ts(59.5), from: "agent", kind: "notice", text: "Main chat result" });
   await app.press("id:user-menu");
   await app.waitUntil(() => app.enabled("id:mark-all-read"), { timeout: 10000 });
@@ -3833,88 +4051,7 @@ test("channels share per-message read state with main chat, and Menu can mark al
   expect(app.shows("id:menu-unread-count")).toBe(false);
 });
 
-test("switching to a channel with as many rows reads its newest message, not the last view's rows", async () => {
-  // The list reports viewable rows by index; a channel with the same rows as the one before reports nothing new.
-  const room = (slug: string, name: string, at: string) => ({ slug, name, goal: name, status: "active", created: ts(-900), last_activity: at, stale: false, count: 1, refs: [], items: [] });
-  const a = { id: "room-a", ts: ts(40), from: "agent", kind: "notice", text: "Room A update", channel: "room-a" };
-  const b = { id: "room-b", ts: ts(50), from: "agent", kind: "notice", text: "Room B update", channel: "room-b" };
-  const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
-    ...hub([], [a, b]),
-    [`GET ${URL}/api/channels`]: { body: { channels: [room("room-a", "Room A", a.ts), room("room-b", "Room B", b.ts)] } },
-    [`GET ${URL}/api/channels/feed?*`]: (r: { url: string }) => ({ body: { events: r.url.includes("room-a") ? [a] : [b] } }),
-  } });
-  const readIds = () => { const raw = app.storage()[`hub.read:${URL}`]; return raw ? (JSON.parse(raw).ids as string[]) : []; };
-  await app.waitFor("id:side-channel-unread-room-a");
-  await app.waitFor("id:side-channel-unread-room-b");
-  await app.press("id:side-channel-room-a");
-  await app.waitFor("text:Room A update");
-  await app.waitUntil(() => readIds().includes("room-a"), { timeout: 10000 });
-  await app.press("id:side-channel-room-b");
-  await app.waitFor("text:Room B update");
-  await app.waitUntil(() => readIds().includes("room-b"), { timeout: 10000 });
-  await app.waitUntil(() => !app.shows("id:side-channel-unread-room-b"));
-  expect(app.shows("id:unread-dot-room-b")).toBe(false);
-});
-
 describe("folding page heads", () => {
-  const omamail = { slug: "omamail", name: "Omamail", goal: "Mail quality and releases", status: "active", created: ts(-900), last_activity: ts(5), stale: false, count: 0, refs: [], items: [] };
-  const quiet = { ...omamail, slug: "quiet", name: "Quiet room", goal: "Nothing much" };
-  const talk = Array.from({ length: 60 }, (_, i) => ({ id: `fold-${i}`, ts: ts(1 + i / 100), from: "agent", kind: "notice", text: `Channel line ${i}`, channel: "omamail" }));
-  const channelHub = () => ({
-    ...hub([], talk),
-    [`GET ${URL}/api/channels`]: { body: { channels: [omamail, quiet] } },
-    [`GET ${URL}/api/channels/feed?*`]: (r: { url: string }) => ({ body: { events: r.url.includes("quiet") ? [] : talk } }),
-  });
-
-  for (const platform of ["macos", "ios", "android"] as const) {
-    test(`a channel's head folds into the bar away from the top and unfolds back there (${platform})`, async () => {
-      const app = await open("./App.tsx", { storage: STORAGE, width: platform === "macos" ? 1200 : 390, height: 800, platform, network: channelHub() });
-      await app.waitFor("id:composer");
-      // the bar no longer carries a connection pill
-      expect(app.shows("text:Live")).toBe(false);
-      expect(app.shows("id:conn")).toBe(false);
-      if (platform !== "macos") await app.press("label:Menu");
-      await app.press("id:side-channel-omamail");
-      await app.waitFor("Channel line 59");
-      // opened at the newest message, the head is far above: the bar holds the name and goal
-      await app.waitFor("id:page-title-folded");
-      expect(app.shows("label:# Omamail, back to the top")).toBe(true);
-      expect(app.shows("id:page-title-detail")).toBe(true);
-      expect(app.shows("text:Mail quality and releases")).toBe(true);
-
-      // back at the top, the head is the page's own again, with its actions
-      await app.scroll("id:timeline", -20000);
-      await app.waitFor("id:channel-edit-goal");
-      await app.waitUntil(() => !app.shows("id:page-title-folded"));
-      expect(app.shows("id:channel-archive")).toBe(true);
-      if (platform === "macos") expect(app.shows("id:page-title")).toBe(true);
-
-      // away from it again it folds; the folded title brings the head back
-      await app.scroll("id:timeline", 20000);
-      await app.waitFor("Channel line 59");
-      await app.waitFor("id:page-title-folded");
-      expect(app.shows("label:Back to bottom")).toBe(false); // still following the newest
-      await app.press("id:page-title-folded");
-      await app.waitFor("id:channel-edit-goal");
-      await app.waitUntil(() => !app.shows("id:page-title-folded"));
-
-      // another channel starts unfolded; the main chat has no head to fold
-      await app.scroll("id:timeline", 20000);
-      await app.waitFor("id:page-title-folded");
-      if (platform !== "macos") await app.press("label:Menu");
-      await app.press("id:side-channel-quiet");
-      await app.waitFor("Nothing much");
-      expect(app.shows("id:page-title-folded")).toBe(false);
-      if (platform !== "macos") await app.press("label:Menu");
-      await app.press("id:side-channel-omamail");
-      await app.waitFor("Channel line 59");
-      await app.waitFor("id:page-title-folded");
-      if (platform !== "macos") await app.press("label:Menu");
-      await app.press(platform === "macos" ? "text:Channel" : "text:Channel >> nth=0");
-      await app.waitUntil(() => !app.shows("Channel line 59"));
-      expect(app.shows("id:page-title-folded")).toBe(false);
-    });
-  }
 
   for (const platform of ["macos", "ios"] as const) {
     test(`a task's Done and Cancel stay in the page's bar as its title folds (${platform})`, async () => {

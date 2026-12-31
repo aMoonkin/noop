@@ -70,6 +70,19 @@ export interface Palette {
   up: string;
   switchOn: string;
   down: string;
+  /** High-contrast GitHub-like Approved green pill fill & foreground. */
+  prApproved: string;
+  prApprovedFg: string;
+  /** High-contrast Request Changes red pill fill & foreground. */
+  prRc: string;
+  prRcFg: string;
+  /** Soft accent tinted button fill & hover (Nex `button-tinted`). */
+  buttonTinted: string;
+  buttonTintedHover: string;
+  /** Translucent hover/press/rim tokens over glass surfaces. */
+  glassRim: string;
+  glassHover: string;
+  glassPressed: string;
 }
 
 /** An object whose getters read the theme's tokens: reads in a reactive
@@ -119,6 +132,15 @@ export const colors: Palette = tokens<keyof Palette>({
   up: "up",
   switchOn: "switch-on",
   down: "down",
+  prApproved: "pr-approved",
+  prApprovedFg: "pr-approved-fg",
+  prRc: "pr-rc",
+  prRcFg: "pr-rc-fg",
+  buttonTinted: "button-tinted",
+  buttonTintedHover: "button-tinted-hover",
+  glassRim: "glass-rim",
+  glassHover: "glass-hover",
+  glassPressed: "glass-pressed",
 });
 
 /** `color` at opacity `a`. */
@@ -221,12 +243,14 @@ export const motion = {
 export const hovered = (): ViewStyle => ({ backgroundColor: alpha(colors.text, 0.1) });
 
 /**
- * The keyboard focus (`focusStyle`): the edge turns the theme's `ring` and a
- * faint 2-point halo lies around the view (`offset` moves the halo out from
- * the edge). The edge carries the focus; the halo stays a hint, as a darker,
- * wider one read as a heavy shadow around fields. A control whose edge cannot
- * show the ring (a switch has none, a primary button's fill is the ring's own
- * tone) passes `strong`, and the halo takes the ring's color instead.
+ * The keyboard focus, given as `focusVisibleStyle` (`focusStyle` would draw it
+ * after a press too, and on the control a dialog focuses as it opens): the edge
+ * turns the theme's `ring` and a faint 2-point halo lies around the view
+ * (`offset` moves the halo out from the edge). The edge carries the focus; the
+ * halo stays a hint, as a darker, wider one read as a heavy shadow around
+ * fields. A control whose edge cannot show the ring (a switch has none, a
+ * primary button's fill is the ring's own tone) passes `strong`, and the halo
+ * takes the ring's color instead.
  */
 /**
  * A text field's focus: its edge comes up in strength, with no ring around it (a ring reads too loud on a field; keyboard

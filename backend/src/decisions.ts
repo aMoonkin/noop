@@ -70,10 +70,46 @@ export function openDecision(task: Record<string, string>, res: Result, host: st
     created: prior?.created ?? now(), source: task.source,
     question: res.question ?? "", recommendation: res.recommendation ?? "", options: opts.join(" | "),
     attachments: (res.attachments ?? []).join(" | ") || undefined,
-    kind: task.kind === "menu" ? "menu" : undefined,
+    kind: task.kind === "menu" ? "menu" : undefined, about: Array.isArray(res.about) && res.about.length ? res.about.join(",") : undefined,
   }, `## Context\n${res.summary}\n\n## Options\n${opts.map((o) => `- ${o}`).join("\n")}\n`);
   return id;
 }
+
+const SLOWER = /变慢|性能代价|剩余代价|slowdown|regression|\bslower\b/i;
+const NOISE = /A\/A|噪声|波动|noise|main (?:against|vs\.?) main|main (?:自身|自己|对 ?main)/i;
+const MEMORY = /内存|\bmemory\b|\bRSS\b/i;
+const PICTURE = /\.(?:png|jpe?g|webp|gif|mp4|mov|webm)$/i;
+
+/** Evidence a card must carry before the judge or the owner reads it. The agent names the kind in `about`; a question that
+ *  itself speaks of a slowdown counts too. The rest of the text does not: over 336 cards "slower" stood in 44, most of them
+ *  not asking about it. What a visible change is, no word tells: only `about` does. */
+export function cardLacks(res: Pick<Result, "question" | "summary" | "options" | "attachments" | "about">): string[] {
+  const about = Array.isArray(res.about) ? res.about : [];
+  const text = [res.question, res.summary, ...(res.options ?? [])].join("\n");
+  const lacks: string[] = [];
+  if (about.includes("slower") || SLOWER.test(res.question ?? "")) {
+    if (!NOISE.test(text)) lacks.push("how much main varies against itself (an A/A run), so the slowdown can be told from noise");
+    if (!MEMORY.test(text)) lacks.push("the peak memory of main and of the change");
+  }
+  if (about.includes("visible") && (res.attachments ?? []).filter((a) => PICTURE.test(a)).length < 2)
+    lacks.push("two pictures of the same scene, before and after, as attachments");
+  return lacks;
+}
+
+/** Give a new card back to its agent, before anyone reads it, when it lacks evidence. Once per task: the check may be wrong,
+ *  and a card must never be lost to it. A refreshed card stays: the owner may be reading it. The task is parked already. */
+export function returnIncomplete(id: string, task: Record<string, string>, res: Result, refreshed: boolean): string[] {
+  const lacks = refreshed || task.card_returned || task.kind === "menu" || isReplyCard(task) ? [] : cardLacks(res);
+  if (!lacks.length) return [];
+  const t = P("tasks", "blocked", `${task.id}.md`);
+  const { meta, body } = readDoc(t);
+  writeDoc(t, { ...meta, card_returned: id }, body);
+  closeDecision(id, `SENT BACK by the card check: the card lacks ${lacks.join("; ")}. Add it to the summary and ask again. ` +
+    "If it cannot be had or does not apply, say so in the summary: the card goes through the second time.", "system");
+  return lacks;
+}
+
+export const openCardIds = () => new Set(list(P("decisions", "open")).map((p) => readDoc(p).meta.id));
 
 type Verdict = { verdict: "decided" | "sent_back" | "hold"; answer?: string; reason: string; cite?: string };
 
@@ -114,11 +150,53 @@ Reply with only a \`\`\`json block: {"verdict": "...", "answer": "...", "reason"
   return ask(prompt, cfg, P("logs", "runs", `${id}-judge.log`));
 }
 
-/** Leading option letter/number of an answer ("B: merge…" → "B"; "1,3" → "1,3"); free text → whole text, lower-cased. */
+/** Leading option letter(s)/number(s) of an answer ("B: merge…" → "B"; "1,3" → "1,3"; "A,B" → "A,B"); free text → whole text, lower-cased.
+ *  A letter list ("A,B", "A，B") is read only when it is the whole answer: "B, a small fix first", "B，A 不行" and
+ *  "A, I agree" are sentences whose pick is the first letter, not a pick of every letter before the first comma. */
 export function choice(s: string | undefined): string {
   const t = (s ?? "").trim();
+  const letters = t.match(/^([A-Za-z](?:\s*[,，]\s*[A-Za-z])+)\s*[.。!！]?$/);
+  if (letters) return letters[1].replace(/\s/g, "").replace(/，/g, ",").toUpperCase();
   const m = t.match(/^([A-Za-z]|\d+(?:\s*[,，]\s*\d+)*)(?=$|[\s:：.)、,，])/);
   return m ? m[1].replace(/\s/g, "").replace(/，/g, ",").toUpperCase() : t.toLowerCase();
+}
+
+/** Option labels in the order offered ("A: x | B: y" → ["A","B"]; "1: x | 2: y" → ["1","2"]). Every option keeps its
+ *  slot even when its label cannot be read ("A（推荐）：x" → the whole option, lower-cased), so mapping a pick by position
+ *  never shifts onto the next option. */
+function optionLabels(options: string | undefined): string[] {
+  return (options ?? "").split(" | ").filter(Boolean).map((o) => choice(o));
+}
+
+/** Map one picked/recommended label onto the offered labels by position (numbers ↔ letters), leaving it alone if unknown. */
+function mapLabel(labels: string[], p: string): string {
+  if (labels.includes(p)) return p;
+  if (/^\d+$/.test(p)) return labels[Number(p) - 1] ?? p; // numbers by position onto letter labels
+  if (/^[A-Z]$/.test(p)) return labels[p.charCodeAt(0) - 65] ?? p; // letters by position onto numeric labels
+  return p;
+}
+
+/** Labels an answer picks. Owners answer multi-item cards by position ("1,2,3") or with "全部"/"all" (every option),
+ *  even when the options are labelled A/B/C — and sometimes the other way round. Map by position onto the offered
+ *  labels so "1,2,3" against "A: … | B: … | C: …" means A,B,C, not an override of recommendation A. */
+export function pickedLabels(options: string | undefined, answer: string | undefined): string[] {
+  const t = (answer ?? "").trim();
+  const labels = optionLabels(options);
+  // only a whole-answer "all" ("全部", "all", "all of them"), not a sentence that happens to start with "all right…"
+  if (/^(全部|全都|都做|all|everything)(\s*(of them|of these))?\s*[。.!！吧]*$/i.test(t)) return labels;
+  const c = choice(t);
+  if (!/^([A-Z](?:,[A-Z])*|\d+(?:,\d+)*)$/.test(c)) return [c]; // free text is one unknown token, not a comma list
+  return [...new Set(c.split(",").map((p) => mapLabel(labels, p)))];
+}
+
+/** True when the answer picks the recommended option. A multi-select answer that includes it ("1,2,3" or "全部" with
+ *  recommendation A/1) is an acceptance with extras, not an override. Both sides are mapped onto the offered labels. */
+export function answerAccepts(options: string | undefined, recommendation: string | undefined, answer: string | undefined): boolean {
+  const rec = choice(recommendation);
+  if (!rec) return false;
+  const labels = optionLabels(options);
+  const picked = pickedLabels(options, answer);
+  return rec.split(",").filter(Boolean).map((r) => mapLabel(labels, r)).every((r) => picked.includes(r));
 }
 
 /** Owner answered: score the judge's shadow answer and, when the owner overrode the agent's recommendation, keep a lesson. */
@@ -126,7 +204,7 @@ function learn(meta: Record<string, string>, answer: string, by: string): Record
   if (!/^owner/.test(by)) return {};
   const extra: Record<string, string | undefined> = {};
   if (meta.shadow_verdict && meta.shadow_answer) extra.shadow_agree = choice(meta.shadow_answer) === choice(answer) ? "yes" : "no";
-  if (meta.recommendation && meta.kind !== "proposals" && choice(meta.recommendation) !== choice(answer)) {
+  if (meta.recommendation && meta.kind !== "proposals" && !answerAccepts(meta.options, meta.recommendation, answer)) {
     extra.overrode_recommendation = "yes";
     const f = P("memory", "lessons.md");
     if (!existsSync(f)) writeFileSync(f, "# Lessons learned (auto-appended by agents)\n\n");
@@ -140,7 +218,7 @@ function learn(meta: Record<string, string>, answer: string, by: string): Record
  *  letter read against the question (D-1180: "接受…？" answered "A", where A was "不接受"). Free-text answers add nothing. */
 export function chosenOptions(options: string | undefined, answer: string): string {
   const opts = (options ?? "").split(" | ").filter(Boolean);
-  const picks = choice(answer).split(",").filter(Boolean);
+  const picks = pickedLabels(options, answer);
   const lines = picks.map(p => opts.find(o => choice(o) === p)).filter((o): o is string => !!o);
   if (!lines.length) return "";
   return `Chosen option (act on this text, not on the letter or the question's wording; re-read it before any ` +
@@ -339,14 +417,15 @@ export function amendDecision(id: string, text: string, by: string): string | nu
   const { meta: dm, body: db } = readDoc(d);
   const tid = dm.task;
   if (!tid) return null;
-  for (const dir of ["inbox", "active", "blocked", "done"]) {
+  for (const dir of ["inbox", "active", "waiting", "blocked", "done"]) {
     const t = P("tasks", dir, `${tid}.md`);
     if (!existsSync(t)) continue;
     const { meta, body } = readDoc(t);
     const note = `\n\n## Owner correction to ${id} (${by}) — overrides the answer above\n${text}\n${chosenOptions(dm.options, text)}Do not act on the earlier answer where this contradicts it.\n`;
-    if (dir === "active") writeDoc(t, { ...meta, gate_override: undefined }, body + note);
+    // a parent parked on its followups stays there and reads the correction when they are done
+    if (dir === "active" || (dir === "waiting" && meta.children)) writeDoc(t, { ...meta, gate_override: undefined }, body + note);
     else {
-      writeDoc(P("tasks", "inbox", `${tid}.md`), { ...meta, claimed_by: undefined, status: undefined, gate_override: undefined }, body + note);
+      writeDoc(P("tasks", "inbox", `${tid}.md`), { ...meta, claimed_by: undefined, status: undefined, gate_override: undefined, wake_at: undefined, wait_kind: undefined, wait_ready: undefined }, body + note);
       if (dir !== "inbox") unlinkSync(t);
     }
     const nextMeta: Record<string, string | undefined> = {
@@ -361,7 +440,7 @@ export function amendDecision(id: string, text: string, by: string): string | nu
     };
     if (/^owner/.test(by)) {
       if (dm.shadow_verdict && dm.shadow_answer) nextMeta.shadow_agree = choice(dm.shadow_answer) === choice(text) ? "yes" : "no";
-      if (dm.recommendation && dm.kind !== "proposals" && choice(dm.recommendation) !== choice(text)) {
+      if (dm.recommendation && dm.kind !== "proposals" && !answerAccepts(dm.options, dm.recommendation, text)) {
         nextMeta.overrode_recommendation = "yes";
       }
     }
@@ -376,10 +455,10 @@ export function sendBack(id: string, reason: string) {
   closeDecision(id, `SENT BACK by judge: ${reason}`, "judge");
 }
 
-export async function routeDecision(id: string, cfg: Cfg, host: string) {
-  let v = await judge(id, cfg);
+export async function routeDecision(id: string, cfg: Cfg, host: string, judged: Verdict | null | Promise<Verdict | null> = judge(id, cfg)) {
+  let v = await judged;
   const f = P("decisions", "open", `${id}.md`);
-  if (!existsSync(f)) return; // withdrawn while the judge read it
+  if (!existsSync(f)) return; // answered or withdrawn while the judge read it
   let { meta, body } = readDoc(f);
   // Every judge run is recorded (hold included) so closeDecision can score it against the owner's answer.
   if (meta.kind !== "menu" && cfg.judge?.enabled !== false) {

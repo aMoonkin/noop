@@ -64,8 +64,12 @@ Three old server paths stay as stubs, because installed copies use them (`backen
 | `backend/src/runner.ts` | prompt building and running Claude Code / Codex |
 | `backend/src/decisions.ts`, `backend/src/autonomy.ts` | the judge, proposals, graduated autonomy |
 | `backend/src/gates.ts`, `backend/src/github.ts` | hard gates, GitHub quota etiquette |
+| `backend/src/review.ts` | `noop pr review`: review, ledger entry and label from one form; lists what an approval lacks, recorded only. `noop pr carry`: keeps a ✅ when only the default branch was merged in since |
 | `backend/src/accounts.ts` | multiple AI accounts, quota cooldown, remote login links |
 | `backend/src/resources.ts` | resource governor and disk cleanup |
+| `backend/src/bench.ts` | `noop bench -- <cmd>`: one measurement at a time per host with the other agents paused; `[host] bench_tasks` in `config.local.toml` sets how many benchmark tasks run side by side (default 1) |
+| `backend/src/presence.ts` | macOS: whether the owner used this Mac in the last ten minutes; the governor then starts fewer agents (`[resources] owner_parallel`, `owner_max_load`, `owner_hold`), and heartbeats carry it as `stats.ownerActive`. The field is absent where it cannot be told (Linux, Windows): that means unknown, not away |
+| `backend/src/priority.ts` | macOS: agents on all cores where `[host] unattended = true` in `config.local.toml`, else Background like the daemon |
 | `backend/src/notify.ts`, `backend/src/server.ts`, `backend/src/cloud.ts` | events, local API, Worker bridge and deploy |
 | `backend/src/medic.ts` | AI self-repair for install/update/daemon failures |
 | `backend/src/sessions.ts` | learning the owner from local Claude/Codex history (redacted, never uploaded raw) |

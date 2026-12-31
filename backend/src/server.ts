@@ -28,9 +28,24 @@ import { localStore } from "./brain";
 import { type Brief, briefFeedback } from "./briefing";
 import { ensureWebClient } from "./webclient";
 import { localSecretList, localSecretPut, localSecretReveal } from "./secrets";
+import { serverNow } from "./sync";
 import { checkSlack, OLD_MARK, SLACK_MANIFEST, slackOn, slackStatus } from "./slack";
 import { DISCORD_PERMISSIONS, discordRules, discordStatus } from "./discord";
 import { type McpServer, mcpProblem, mcpServers } from "../../src/state/mcp-servers";
+import {
+  configuredPrRepos,
+  defaultMergeMethodOf,
+  dispatchPrAction,
+  getPrSnapshot,
+  githubSettingsPatch,
+  hydratePrDetail,
+  onPrsChanged,
+  ownerEditPrTitle,
+  ownerMergePr,
+  ownerOverridePr,
+  refreshPrSnapshot,
+  syncPrReposWithConfig,
+} from "./prs";
 
 export type Event = {
   id: string; ts: string; from: string; kind: "notice" | "decision" | "menu" | "proposals" | "login" | "owner" | "system";
@@ -56,6 +71,13 @@ const sockets = new Set<Sock>();
 const STATUS_PUSH_MS = 5_000;
 let statusPushed = "";
 let statusTimer: ReturnType<typeof setInterval> | null = null;
+function pushPrs() {
+  const watching = [...sockets].filter((ws) => ws.data?.status);
+  if (!watching.length) return;
+  const s = JSON.stringify({ $prs: getPrSnapshot() });
+  for (const ws of watching) try { ws.send(s); } catch {}
+}
+onPrsChanged(() => pushPrs());
 function pushStatus(force = false) {
   const watching = [...sockets].filter((ws) => ws.data?.status);
   if (!watching.length) {
@@ -72,11 +94,14 @@ function pushStatus(force = false) {
   for (const ws of watching) try { ws.send(s); } catch { /* the socket is going away */ }
 }
 type Inbound = { id: string; answer: string; source: string };
-/** Answers waiting for the daemon's next tick live on disk (primary-local, next to the feed): kept in memory, an answer
+/** Answers the daemon has yet to handle live on disk (primary-local, next to the feed): kept in memory, an answer
  * that came in just before a restart (self-update) was lost with no receipt, and its card stayed open. */
 const INBOUND = join(DATA, "..", "inbound.json");
 const queue = (items: Inbound[]) => items.length ? writeFileSync(INBOUND, JSON.stringify(items)) : rmSync(INBOUND, { force: true });
-const enqueue = (r: Inbound) => queue([...pendingInbound(), r]);
+let answerCame: (() => void) | null = null;
+/** Called after every queued answer, so the daemon can handle it now instead of at its next tick. */
+export const onAnswer = (fn: () => void) => { answerCame = fn; };
+const enqueue = (r: Inbound) => { queue([...pendingInbound(), r]); answerCame?.(); };
 /** A chat message goes to the chat brain (backend/src/brain.ts), which replies and acts through noop's tools. `reply`: the task
  * whose message the owner replied to ("T-0125"), or whose page they wrote on; `answered`: the decision the owner answered
  * moments ago (the message may change that answer); `sentAt`: when the owner sent it (for latency). */
@@ -266,7 +291,7 @@ export function status() {
 }
 
 // ---------------------------------------------------------------- settings (UI-adjustable, shared via data repo)
-const SETTABLE = ["clis", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "slack", "discord", "claude_accounts"]; // claude_accounts: { <account>: { label, priority, enabled } }; whitelisted (fleet: only host_priority and host_tags; slack: only its rules, never a token) top-level keys
+const SETTABLE = ["clis", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "slack", "discord", "claude_accounts", "github"]; // claude_accounts: { <account>: { label, priority, enabled } }; whitelisted (fleet: only host_priority and host_tags; slack: only its rules, never a token; github: repos & default_merge_method) top-level keys
 
 /** What an agent is for, from its profile's first line: "# Name (中文名) — what it does". */
 /** Chinese titles and one-liners for the built-in roles (a profile's own Chinese "(标题)" and text still win where present). */
@@ -352,6 +377,7 @@ export function settingsView() {
       discord: { ...discordStatus(), rules: discordRules(cfg.discord ?? {}, true), permissions: DISCORD_PERMISSIONS },
       hosts: knownHosts().map((host) => ({ host, priority: hostPriority(cfg, host), primary: host === primaryHost(cfg), tags: ownerTags(cfg, host), caps: beatCaps(host) })),
       tag_glossary: TAG_GLOSSARY,
+      github: { repos: configuredPrRepos(cfg), default_merge_method: defaultMergeMethodOf(cfg) },
     },
     options: { clis: [
       ["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"],
@@ -384,6 +410,12 @@ export function accountPrefsPatch(v: unknown): Record<string, unknown> {
   return out;
 }
 
+/** Stamp the accounts this save switches back on, so every machine forgets the limit each hit before (accounts.ts, dropOldLimits). */
+export function stampSwitchedOn(cur: unknown, patch: Record<string, any>, now = serverNow()): Record<string, any> {
+  const was = (cur ?? {}) as Record<string, any>;
+  return Object.fromEntries(Object.entries(patch).map(([n, p]) => [n, p.enabled === true && was[n]?.enabled === false ? { ...p, on_at: now.toISOString() } : p]));
+}
+
 export async function saveSettings(patch: Record<string, unknown>) {
   const cur = existsSync(P("settings.json")) ? JSON.parse(readFileSync(P("settings.json"), "utf8")) : {};
   const deep = (a: any, b: any): any => {
@@ -406,7 +438,8 @@ export async function saveSettings(patch: Record<string, unknown>) {
   }
   if ("slack" in clean) clean.slack = slackRules(clean.slack);
   if ("discord" in clean) clean.discord = discordRules(clean.discord); // rules only; the bot token is a shared key
-  if ("claude_accounts" in clean) clean.claude_accounts = accountPrefsPatch(clean.claude_accounts);
+  if ("claude_accounts" in clean) clean.claude_accounts = stampSwitchedOn(cur.claude_accounts, accountPrefsPatch(clean.claude_accounts));
+  if ("github" in clean) clean.github = githubSettingsPatch(clean.github);
   if ("mcp_servers" in clean) {
     // the whole list replaces the saved one. The app checks each entry first; here an entry that still fails
     // (a literal secret above all: the data repo syncs through the cloud) is left out rather than failing the save,
@@ -417,6 +450,7 @@ export async function saveSettings(patch: Record<string, unknown>) {
   }
   const next = deep(cur, clean);
   writeFileSync(P("settings.json"), JSON.stringify(next, null, 2) + "\n");
+  if ("github" in clean) syncPrReposWithConfig(loadConfig());
   await settingsHook?.(JSON.stringify(clean));
   return settingsView();
 }
@@ -520,9 +554,31 @@ export function withAttachments(text: string, files: string[], missing = 0): str
     if (body.length > PASTED_MAX) body = `${body.slice(0, PASTED_MAX)}\n…(truncated, full text in ${f})`;
     return `\n\n--- pasted text (${basename(f)}) ---\n${body.trim()}\n--- end of pasted text ---`;
   }).join("");
-  return `${text.trim() || (pasted ? "(the owner pasted a long text, below)" : "(see the attached images)")}${pasted}\n\nAttached images from the owner (absolute paths on the primary host; open them to see; a .md is a long text the owner pasted, already included above):\n${lines.join("\n")}`;
+  return `${text.trim() || (pasted ? "(the owner pasted a long text, below)" : "(see the attached images)")}${pasted}\n\nAttached images from the owner (absolute paths; open them to see; a .md is a long text the owner pasted, already included above):\n${lines.join("\n")}`;
 }
 const PASTED_MAX = 60_000;
+
+/** A saved attachment as any machine's text names it: <home>/.noop/attachments/<message>/<media id>. */
+const ATTACHMENT = /(?<![\w.\-\/~])(?:~|(?:\/[\w.\-]+)+)\/\.(?:noop|agent-hub)\/attachments\/([\w\-][\w.\-]*)\/(\w(?:[\w.\-]*\w)?)(?![\w.\-]*\/)/g;
+
+/** A task's text for the agent on this machine. The owner's attachments are saved on the primary, so the ones missing here
+ *  are downloaded, and their paths become this machine's. One that cannot be had is said in the text; it never stops the task.
+ *  Only for the prompt: the task file keeps the paths as written, since another machine may run it next. */
+export async function localAttachments(text: string, fetchOne: FetchAttachment, root = ATTACH_DIR): Promise<string> {
+  const files = new Map<string, Promise<boolean>>(); // by local path: is it here now?
+  const local = (key: string, name: string) => join(root, key, name);
+  for (const [, key, name] of text.matchAll(ATTACHMENT)) {
+    const f = local(key, name), media = `/media/${name}`;
+    if (files.has(f) || !ownerAttachments([media])) continue;
+    files.set(f, existsSync(f) ? Promise.resolve(true) : saveAttachments(key, [media], fetchOne, root).then((saved) => saved.length > 0, () => false));
+  }
+  const here = new Map(await Promise.all([...files].map(async ([f, saved]) => [f, await saved] as const)));
+  return text.replace(ATTACHMENT, (path, key, name) => {
+    const f = local(key, name);
+    if (!here.has(f)) return path;
+    return here.get(f) ? f : `${path} (could not be downloaded to this machine: say so, never guess what it shows)`;
+  });
+}
 
 export async function handleOwnerMessage(
   text: string, reply_to?: string, noAmend = false,
@@ -632,6 +688,40 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
       }
       if (url.pathname === "/api/feed") return json({ events: feed(url.searchParams.get("since") ?? undefined) });
       if (url.pathname === "/api/status") return json(status());
+      if (url.pathname === "/api/prs" && req.method === "GET") return json(getPrSnapshot());
+      if (url.pathname === "/api/prs/refresh" && req.method === "POST") {
+        const b = (await req.json().catch(() => ({}))) as { force?: boolean; repo?: string };
+        return json(await refreshPrSnapshot(loadConfig(), { force: b.force === true, repo: typeof b.repo === "string" ? b.repo : undefined }));
+      }
+      if (url.pathname === "/api/prs/detail" && req.method === "POST") {
+        const b = (await req.json().catch(() => ({}))) as { repo?: string; number?: number };
+        const item = await hydratePrDetail(loadConfig(), String(b.repo ?? ""), Number(b.number));
+        return item ? json({ ok: true, item }) : json({ error: "PR not found" }, 404);
+      }
+      if (url.pathname === "/api/prs/merge" && req.method === "POST") {
+        const b = (await req.json().catch(() => ({}))) as any;
+        const r = await ownerMergePr(loadConfig(), b);
+        if (r.ok) pushStatus(true);
+        return r.ok ? json(r) : json(r, 400);
+      }
+      if (url.pathname === "/api/prs/title" && req.method === "POST") {
+        const b = (await req.json().catch(() => ({}))) as any;
+        const r = await ownerEditPrTitle(loadConfig(), b);
+        if (r.ok) pushStatus(true);
+        return r.ok ? json(r) : json(r, 400);
+      }
+      if (url.pathname === "/api/prs/override" && req.method === "POST") {
+        const b = (await req.json().catch(() => ({}))) as any;
+        const r = await ownerOverridePr(loadConfig(), b);
+        if (r.ok) pushStatus(true);
+        return r.ok ? json(r) : json(r, 400);
+      }
+      if (url.pathname === "/api/prs/action" && req.method === "POST") {
+        const b = (await req.json().catch(() => ({}))) as any;
+        const r = await dispatchPrAction(loadConfig(), b);
+        if (r.ok) pushStatus(true);
+        return r.ok ? json(r) : json(r, 400);
+      }
       if (url.pathname === "/api/files/list" && req.method === "GET") {
         const files = listDataFiles(url.searchParams.get("prefix") ?? "");
         return files ? json({ files }) : json({ error: "prefix not readable" }, 403);
@@ -736,6 +826,7 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         sockets.add(ws);
         if (!ws.data?.status) return;
         pushStatus(true); // the dashboard as of now (even unchanged), then on every change while this client watches
+        if (getPrSnapshot().updatedAt) try { ws.send(JSON.stringify({ $prs: getPrSnapshot() })); } catch {}
         statusTimer ??= setInterval(pushStatus, STATUS_PUSH_MS);
       },
       close(ws) { sockets.delete(ws); pushStatus(); }, // the last watcher leaving also stops the timer

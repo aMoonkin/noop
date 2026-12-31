@@ -8,7 +8,7 @@
 // owner messages reach this daemon over the existing owner→fleet inbox (long-polled, so within milliseconds), and the
 // reply goes back as a normal feed event.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { type Account, accountEnv, accounts, claudeAuthArgs, classify, credStamp, reportFailure, sharedKeyId, usable } from "./accounts";
+import { type Account, accountEnv, accounts, claudeAuthArgs, classify, classifyFor, credStamp, gatewayRefused, reportFailure, sharedKeyId, usable } from "./accounts";
 import { AGY_DENY_ALL_TOOLS, agyInputMessage, agyResult, agyStepUpdate } from "./agy-output";
 import { sharedSecrets } from "./secrets";
 import { channelPrompt } from "./channels";
@@ -142,7 +142,7 @@ export function dataActs(host: string, io = { pull: _pull, push: _commitPush }):
       await pull();
       const f = P(...op.file.split("/"));
       mkdirSync(join(f, ".."), { recursive: true });
-      const line = `- ${op.text.replace(/\s*\n\s*/g, " ")} _(owner, ${today()}, via chat)_\n`;
+      const line = memoryLine(op.text, today());
       const prev = existsSync(f) ? readFileSync(f, "utf8") : "";
       if (prev.includes(op.text.trim())) return { ok: true, file: op.file, note: "already there" };
       writeFileSync(f, prev && !prev.endsWith("\n") ? `${prev}\n${line}` : prev + line);
@@ -169,6 +169,14 @@ export function dataActs(host: string, io = { pull: _pull, push: _commitPush }):
 export interface Model {
   /** One conversation: send a user turn, get the assistant's text. close() when done. */
   open(system: string): Promise<{ send(text: string): Promise<string>; close(): void }>;
+}
+
+/** One entry for a memory file: a single "- " line that says who asked and when. The chat model often writes that itself,
+ *  as in "… (owner, 2026-12-10, via chat)"; adding the tag again had left 98 lines with it twice (T-17474). */
+export function memoryLine(text: string, day: string): string {
+  const one = text.trim().replace(/\s*\n\s*/g, " ").replace(/^- /, "");
+  const tagged = new RegExp(`[（(][^（()）]*(?:owner|老板)[^（()）]*${day}`).test(one);
+  return `- ${one}${tagged ? "" : ` _(owner, ${day}, via chat)_`}\n`;
 }
 
 const BRAIN_DIR = join(HOME_DIR, "brain"); // empty cwd: no project CLAUDE.md, no repo context for the CLI to load
@@ -257,7 +265,7 @@ export class ClaudeModel implements Model {
         send: async (text: string) => {
           try { return await session.send(text); }
           catch (error) {
-            const kind = classify(String(error));
+            const kind = classifyFor(a, String(error));
             if (kind) await reportFailure(a, kind, String(error), cfg);
             throw error;
           }
@@ -265,7 +273,7 @@ export class ClaudeModel implements Model {
       };
     } }));
     if (!models.length) throw new Error("No Claude account available");
-    return new FallbackModel(models, undefined, (err) => classify(String(err)) !== null).open(system);
+    return new FallbackModel(models, undefined, (err) => classify(String(err)) !== null || gatewayRefused(String(err))).open(system);
   }
 }
 
@@ -273,9 +281,9 @@ export class ClaudeModel implements Model {
  *  process per conversation: each send writes one user message and reads stdout until the turn's `result` event.
  *  agy has no `--system-prompt` flag, so the system prompt is prepended to the first turn only. */
 export class AgyProcessModel implements Model {
-  private next: { proc: ReturnType<typeof Bun.spawn>; stderr: Promise<string>; tail: () => string } | null = null;
+  private next: { proc: ReturnType<typeof Bun.spawn>; stderr: Promise<string>; tail: () => string; system: string } | null = null;
   constructor(private model = "gemini-helium-low", private cli = "agy", private timeoutMs = 45_000, private account?: Account) {}
-  private spawn() {
+  private spawn(system: string) {
     mkdirSync(BRAIN_DIR, { recursive: true });
     const authEnv = this.account ? accountEnv(this.account) : {};
     const cmd = [this.cli, "--input-format", "stream-json", "--output-format", "stream-json",
@@ -293,10 +301,10 @@ export class AgyProcessModel implements Model {
       } catch {}
       return errTail;
     })();
-    return { proc, stderr, tail: () => errTail };
+    return { proc, stderr, tail: () => errTail, system };
   }
   /** Spawn the next process now, so the first message is fast too. */
-  warm(_system = "") { if (!this.next || this.next.proc.exitCode !== null) { this.next?.proc.kill(); this.next = this.spawn(); } }
+  warm(system = "") { if (!this.next || this.next.system !== system || this.next.proc.exitCode !== null) { this.next?.proc.kill(); this.next = this.spawn(system); } }
   /** Drop the prewarmed process after the CLI's login changes: it would keep the old account's session. */
   dispose() { this.next?.proc.kill(); this.next = null; }
   async open(system: string) {
@@ -385,7 +393,7 @@ export class AgyModel implements Model {
         send: async (text: string) => {
           try { return await session.send(text); }
           catch (error) {
-            const kind = classify(String(error));
+            const kind = classifyFor(a, String(error));
             if (kind) await reportFailure(a, kind, String(error), cfg);
             throw error;
           }
@@ -393,7 +401,7 @@ export class AgyModel implements Model {
       };
     } }));
     if (!models.length) throw new Error("No Antigravity account available");
-    return new FallbackModel(models, undefined, (err) => classify(String(err)) !== null).open(system);
+    return new FallbackModel(models, undefined, (err) => classify(String(err)) !== null || gatewayRefused(String(err))).open(system);
   }
 }
 

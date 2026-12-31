@@ -1,15 +1,20 @@
-import { cleanup, Overlay, platform, reduceMotion, safeArea, signal, Text } from "nsh";
+import { cleanup, Overlay, platform, reduceMotion, safeArea, signal, Text, View } from "nsh";
 import { Toast, ToastManager, ToastStack, type ToastEntry } from "nsh/base";
-import { colors, Icon, menuPopup } from "../ui";
+import { colors, Icon, IconButton, toastGlassSurface } from "../ui";
 
-/** A phone shows it as a banner under the status bar; a desktop or the web at the bottom right, as their notices do. */
+/** A phone shows it as a banner under the status bar; a desktop or the web at the bottom right, as Nex's notices do. */
 const mobile = platform.os === "ios" || platform.os === "android";
 
-/** One retained save confirmation, shared by all settings pages. */
+/** What a toast reports. A failure stays long enough to be read, and never looks like a success. */
+export type ToastTone = "success" | "danger";
+export const TOAST_MS: Record<ToastTone, number> = { success: 2200, danger: 10_000 };
+
+/** One retained result, shared by all settings pages and PR actions. */
 export function createSettingsToast() {
   const manager = new ToastManager();
   const entries = signal<ToastEntry[]>([]);
   const expanded = signal(false);
+  const tone = signal<ToastTone>("success");
   let timer: ReturnType<typeof setInterval> | undefined;
   let disposed = false;
   const sync = () => entries.set(manager.visible(1));
@@ -28,43 +33,70 @@ export function createSettingsToast() {
   }
   cleanup(() => { disposed = true; clearInterval(timer); manager.dispose(); });
   return {
-    entries, expanded, dismiss,
-    show(message: string) {
+    entries, expanded, tone, dismiss,
+    show(message: string, as: ToastTone = "success") {
       if (disposed) return;
-      manager.push("settings-saved", message, { timeout: 2000 });
+      tone.set(as);
+      manager.push("settings-saved", message, { timeout: TOAST_MS[as] });
       run();
     },
   };
 }
 
+/** Liquid Glass capsule toast notification: hugs content naturally on desktop, top pill banner on mobile. */
 export function SettingsToast(props: { state: ReturnType<typeof createSettingsToast> }) {
+  const failed = () => props.state.tone() === "danger";
   return (
     <Overlay
       style={mobile
-        ? { pointerEvents: "box-none", left: 0, right: 0, top: 0, paddingTop: safeArea().top + 8, paddingHorizontal: 12, alignItems: "center" }
-        : { pointerEvents: "box-none", right: 0, bottom: 0, padding: 16, alignItems: "flex-end" }}
+        ? { pointerEvents: "box-none", left: 0, right: 0, top: 0, paddingTop: safeArea().top + 8, paddingHorizontal: 14, alignItems: "center" }
+        : { pointerEvents: "box-none", right: 0, bottom: 0, paddingRight: 18, paddingBottom: 18, alignItems: "flex-end" }}
     >
-      <ToastStack closeOnEscape={!mobile} placement={mobile ? "topCenter" : "bottomRight"} style={{ width: mobile ? "100%" : 300, maxWidth: mobile ? 420 : "100%" }}
+      <ToastStack
+        closeOnEscape={!mobile}
+        placement={mobile ? "topCenter" : "bottomRight"}
+        style={{
+          alignItems: mobile ? "center" : "flex-end",
+          maxWidth: mobile ? 380 : 360,
+        }}
         motion={reduceMotion() ? { duration: 0 } : undefined}
         onExpandedChange={({ expanded }) => props.state.expanded.set(expanded)}
-        onCancel={props.state.dismiss}>
+        onCancel={props.state.dismiss}
+      >
         <Each of={props.state.entries()} key={(entry) => entry.id}>
           {(entry) => (
-            <Toast testID="settings-toast" transitionStatus={entry().status}
-              accessibilityLabel={String(entry().value)} onDismissRequest={props.state.dismiss}
+            <Toast
+              testID="settings-toast"
+              transitionStatus={entry().status}
+              accessibilityLabel={String(entry().value)}
+              swipeDirection={mobile ? "up" : "right"}
+              swipeThreshold={mobile ? 24 : 50}
+              onDismissRequest={props.state.dismiss}
               class="transition-all duration-200 motion-reduce:transition-none"
               startingClass={reduceMotion() ? "" : mobile ? "opacity-0 -translate-y-3" : "opacity-0 translate-y-2"}
-              endingClass={mobile ? "opacity-0 -translate-y-3" : "opacity-0"} swipingClass="transition-none"
+              endingClass={mobile ? "opacity-0 -translate-y-3" : "opacity-0"}
+              swipingClass="transition-none"
               style={{
-                ...menuPopup(),
-                minWidth: 0,
-                flexDirection: "row", alignItems: "center", gap: 10,
-                paddingHorizontal: 14, paddingVertical: mobile ? 12 : 10,
-                // a phone's banner is a rounder capsule, as the system's
-                ...(mobile ? { borderRadius: 18 } : {}),
-              }}>
-              <Icon name="check" size={16} tint={colors.up} />
-              <Text style={{ flex: 1, minWidth: 0, fontSize: mobile ? 15 : 13.5, color: colors.text }}>{String(entry().value)}</Text>
+                ...toastGlassSurface(mobile ? 20 : 18),
+                alignSelf: mobile ? "center" : "flex-end",
+                maxWidth: mobile ? 360 : 340,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+                paddingLeft: 13,
+                paddingRight: mobile ? 14 : 8,
+                paddingVertical: mobile ? 10 : 6,
+              }}
+            >
+              <View testID={failed() ? "settings-toast-failed" : "settings-toast-ok"}>
+                <Icon name={failed() ? "alert-triangle" : "check-circle"} size={15} tint={failed() ? colors.danger : colors.up} />
+              </View>
+              <Text style={{ flexShrink: 1, minWidth: 0, fontSize: mobile ? 14 : 13, lineHeight: mobile ? 19 : 18, fontWeight: "500", color: colors.text, numberOfLines: failed() ? 4 : 2 }}>
+                {String(entry().value)}
+              </Text>
+              <If when={!mobile}>
+                <IconButton icon="close" size="sm" tooltip={false} label="Dismiss" onPress={props.state.dismiss} />
+              </If>
             </Toast>
           )}
         </Each>

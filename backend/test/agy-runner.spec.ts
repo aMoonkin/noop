@@ -67,7 +67,9 @@ describe("cliCommand, gates and MCP", () => {
     const settings = JSON.parse(cmd[cmd.indexOf("--settings") + 1]);
     expect(settings.permissions.deny).toEqual(expect.arrayContaining([
       "command(gh pr merge)", "command(gh repo delete)", "command(rm -rf /)", "command(pkill)",
-      "command(git push --force)", "command(gh api repos/)",
+      "command(regex:^git push --force.*$)", "command(regex:^git push .* --force.*$)",
+      "command(git push --all)", "command(git push --mirror)",
+      "command(regex:^git push .* \\+.*$)", "command(gh api repos/)",
       "command(regex:^git push .* main$)", "command(regex:^git -C .* push .* main$)",
       "command(kubectl delete)", "write_file(/etc/secret)",
     ]));
@@ -636,7 +638,11 @@ printf '%s\\n' '{"event":"result","result":{"status":"SUCCESS","response":"guest
     expect(cmd[cmd.indexOf("--output-format") + 1]).toBe("stream-json");
     expect(cmd).not.toContain("--mcp-config");
     const deny = JSON.parse(cmd[cmd.indexOf("--settings") + 1]).permissions.deny;
-    expect(deny).toEqual(expect.arrayContaining(["command(git push --force)", "command(git push -f)", "command(rm -rf /)", "command(rm -rf ~)"]));
+    expect(deny).toEqual(expect.arrayContaining([
+      "command(regex:^git push --force.*$)", "command(regex:^git push .* --force.*$)",
+      "command(git push -f)", "command(regex:^git push -f .*$)", "command(regex:^git push .* -f .*$)",
+      "command(regex:^git push .* \\+.*$)", "command(rm -rf /)", "command(rm -rf ~)",
+    ]));
     expect(medicCommand("claude")).toContain("--disallowedTools");
     expect(medicCommand("codex")).toContain("--json");
   });

@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { expect, spyOn, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { checkpointFallback, checkpointRecoveryBody, due, recordRunLimit, validEvery, waitProgressIsNew } from "../src/cli";
@@ -146,6 +146,7 @@ test("checkpoint fallback parks with an executable time-based wait_check", () =>
   expect(checkpointFallback("T-1", "/tmp/run.log", 300_000)).toMatchObject({
     status: "waiting",
     wait_kind: "ci",
+    wait_reason: "time",
     wait_minutes: 5,
     wait_check: 'test "$(date +%s)" -ge 300',
   });
@@ -310,6 +311,8 @@ test("a host that is never idle still checks for new framework code after a few 
   expect(updateDue({ ...at, running: 3, last: t - 5 * h })).toBe(false);
   expect(updateDue({ ...at, running: 3, last: t - 7 * h })).toBe(true);
   expect(updateDue({ ...at, running: 3, last: t - 7 * h, everyMs: 12 * h })).toBe(false); // the owner set a longer interval
+  expect(updateDue({ ...at, running: 3, last: t - 7 * h, bench: true })).toBe(false); // a benchmark task postpones it
+  expect(updateDue({ ...at, running: 3, last: t - 13 * h, bench: true })).toBe(true); // but not for good
 });
 
 test("selfUpdate defers while tasks run on this host", async () => {
@@ -362,8 +365,14 @@ test("a release's test suite that never exits is stopped at its deadline, childr
   expect(hung.exitCode).not.toBe(0);
   expect(hung.stdout).toContain("started");
   expect(Date.now() - started).toBeLessThan(10_000);
-  const ok = await runWithDeadline([shellBash(), "-c", "echo done"], tmpdir(), 5_000);
-  expect(ok).toEqual({ exitCode: 0, stdout: "done\n", stderr: "", timedOut: false });
+  let pid = 0;
+  const ok = await runWithDeadline([shellBash(), "-c", "echo done"], tmpdir(), 5_000, (p) => { pid = p; });
+  expect(pid).toBeGreaterThan(0); // selfUpdate registers it, so a measurement can pause the suite
+  expect(ok).toEqual({ exitCode: 0, stdout: "done\n", stderr: "", timedOut: false, paused: false });
+  // time while a measurement holds the machine is not the command's: 1 s of its own is not used up while it is held
+  const from = Date.now();
+  const held = await runWithDeadline([shellBash(), "-c", "sleep 3; echo done"], tmpdir(), 1_000, undefined, () => Date.now() - from < 20_000);
+  expect(held).toMatchObject({ exitCode: 0, timedOut: false, paused: true });
 });
 
 test("a release refused only on timeouts is retried after a cooldown", async () => {
@@ -654,6 +663,28 @@ test("a run stopped by its work limit uses a distinct checkpoint marker", async 
     rmSync(dir, { recursive: true, force: true });
   }
 }, 5_000);
+
+test("time the host slept does not count against the work limit", async () => {
+  const dir = mkdtempSync(`${tmpdir()}/noop-slept-`);
+  const block = '```json\n{"status":"done","summary":"finished after the wake"}\n```';
+  // finishes just after its 8 s limit: only a deadline that moved out by the sleep (to 16 s) lets it. The finish is a
+  // point in time, not a delay from the child's start: on a loaded host Bun can take seconds to start the child, and a
+  // delay counted from there ran into the moved deadline too (a06d703 was refused for that)
+  const script = `setTimeout(() => console.log(${JSON.stringify(block)}), Math.max(0, ${Date.now() + 9000} - Date.now()))`;
+  const cfg = { clis: { fake: { command: [process.execPath, "-e", script] }, timeout_minutes: 8 / 60 } } as unknown as Cfg;
+  const clock = Date.now;
+  let slept = 0;
+  Date.now = () => clock() + slept;
+  try {
+    const run = runAgent("fake", "prompt", dir, cfg, `${dir}/run.log`);
+    await Bun.sleep(200);
+    slept = 60 * 60_000; // the lid closes for an hour
+    expect(parseResult(await run)).toMatchObject({ status: "done", summary: "finished after the wake" });
+  } finally {
+    Date.now = clock;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 40_000);
 
 test("a work-limit run hands off to a checkpoint-only run end to end", async () => {
   const dir = mkdtempSync(`${tmpdir()}/noop-checkpoint-e2e-`);
@@ -1013,11 +1044,16 @@ test("every way of pushing to main or master is gated; agent branches and noop p
     "git push upstream main", "git -C /tmp/repo push origin HEAD:main", "git -C /tmp/repo push origin main",
     "git push origin HEAD:refs/heads/master --no-verify", "git push origin +refs/heads/main", "git push --all origin",
     "git push --mirror origin", "git push --force origin agent/x", "git push -f origin agent/x",
+    // the flag at the end, behind -C, or as a `+` refspec
+    "git push origin agent/x --force", "git push origin agent/x -f", "git push origin agent/x --force-with-lease=agent/x",
+    "git push -u -f origin agent/x", "git push -f", "git -C /tmp/repo push -f origin agent/x", "git -C /tmp/repo push --force",
+    "git -C /tmp/repo push origin agent/x --force", "git push origin +agent/x", "git push origin --all",
   ]) expect([c, gated(c)]).toEqual([c, true]);
   for (const c of [
     "git push origin agent/T-J0438-push-gate", "git push -u origin agent/fix-main", "git push origin HEAD:agent/main-docs",
     "git push origin HEAD:refs/heads/agent/x", "git push origin main-docs", "git -C /tmp/repo push origin agent/x",
-    "git push", "git pull --rebase origin main", "noop push", "noop push --dry-run", "git log origin/main",
+    "git push", "git push origin agent/T-1-fast-force", "git push origin agent/T-1-f", "git push origin feat+x", "git push --follow-tags origin agent/x",
+    "git pull --rebase origin main", "noop push", "noop push --dry-run", "git log origin/main",
   ]) expect([c, gated(c)]).toEqual([c, false]);
   // a `*` rule must never end in the legacy `:*`, or Claude Code would read its `*` literally
   for (const r of rules) expect(r.includes("*") && /:\*\)$/.test(r) && r.slice(0, -3).includes("*")).toBe(false);
@@ -1194,11 +1230,14 @@ test("policies keep autonomy.md, the alphabetically first file, when the folder 
   const dir = mkdtempSync(join(tmpdir(), "noop-policies-"));
   try {
     writeFileSync(join(dir, "autonomy.md"), "MUST ASK\n" + "A".repeat(4000));
-    for (const f of ["experiments.md", "review.md", "verification.md", "writing-code.md"]) writeFileSync(join(dir, f), f + "\n" + "x".repeat(4000));
+    for (const f of ["experiments.md", "review.md", "verification.md", "writing-code.md"]) writeFileSync(join(dir, f), f + "\n" + "x".repeat(10_000));
     const out = readAll(dir, POLICY_BUDGET, POLICY_KEEP);
     expect(out).toContain("### autonomy.md\nMUST ASK"); // was the file cut away whole at 12000 (T-16282)
-    expect(out).toContain("cut to the last"); // 20k: something else is cut, and named
+    expect(out).toContain("cut to the last"); // 44k: something else is cut, and named
     expect(out).not.toContain("not shown: autonomy.md");
+    // five files of 6k, a little over the 27.8k the hub had on 2026-12-31: all of it fits (T-17529, T-18088)
+    for (const f of ["autonomy.md", "experiments.md", "review.md", "verification.md", "writing-code.md"]) writeFileSync(join(dir, f), "y".repeat(6000));
+    expect(readAll(dir, POLICY_BUDGET, POLICY_KEEP)).not.toContain("cut to the last");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -1212,6 +1251,21 @@ test("memory prompts keep principles.md last, so it is the last kept file cut", 
     const out = readAll(dir, MEMORY_BUDGET, MEMORY_KEEP);
     expect(out).toContain("LAST RULE"); // at 12000 focus.md and owner.md left principles.md ~1000 characters (T-16282)
     expect(out.endsWith("LAST RULE")).toBe(true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("memory prompts keep the owner's standing instructions (work-style.md) whole next to the kept files", async () => {
+  const { readAll, MEMORY_BUDGET, MEMORY_KEEP } = await import("../src/core");
+  const dir = mkdtempSync(join(tmpdir(), "noop-memory-style-"));
+  try {
+    // sizes of the hub on 2026-12-28 (T-17529)
+    for (const [f, n] of [["focus.md", 3000], ["owner.md", 1600], ["principles.md", 8000], ["taste.md", 15300], ["release-cadence.md", 12300]] as const)
+      writeFileSync(join(dir, f), "x".repeat(n));
+    writeFileSync(join(dir, "work-style.md"), "FIRST INSTRUCTION\n" + "w".repeat(13200) + "\nNEWEST INSTRUCTION");
+    const out = readAll(dir, MEMORY_BUDGET, MEMORY_KEEP);
+    expect(out).toContain("### work-style.md\nFIRST INSTRUCTION");
+    expect(out).toContain("NEWEST INSTRUCTION");
+    expect(out).toContain("not shown: release-cadence.md");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -1275,8 +1329,8 @@ test("isExclusive/isBench: only weight exclusive holds a whole host; a bench tas
   expect(isBench({ requires: "os:linux,benchmark" })).toBe(false);
 });
 
-test("pickTask: a bench task runs beside other work, but never beside another bench task (T-15718)", async () => {
-  const { pickTask, benchRunning, writeDoc, P, hostName } = await import("../src/core");
+test("pickTask: a bench task runs beside other work, but beside another bench task only where the machine allows it (T-15718)", async () => {
+  const { pickTask, benchRunning, benchSlots, benchTasks, writeDoc, P, hostName } = await import("../src/core");
   const cfg = { clis: { default: ["claude", "codex"] }, host: { caps: ["bench"] } } as any;
   const at = new Date(Date.now() - 3600_000).toISOString();
   writeDoc(P("tasks", "inbox", "T-9051.md"), { id: "T-9051", title: "measure", agent: "lead", requires: "bench", priority: "urgent", planned: at, created: at }, "x");
@@ -1297,7 +1351,13 @@ test("pickTask: a bench task runs beside other work, but never beside another be
     expect(benchRunning(me)).toBe("T-9053");
     expect(benchRunning(me, new Set(["T-1"]))).toBeNull();
     expect(benchRunning("another-host")).toBeNull();
-  } finally { rmSync(P("tasks", "active", "T-9053.md"), { force: true }); }
+    writeDoc(P("tasks", "active", "T-9054.md"), { id: "T-9054", title: "measure too", agent: "lead", requires: "os:macos,bench", claimed_by: me }, "z");
+    expect(benchTasks(me)).toEqual(["T-9053", "T-9054"]);
+    expect(benchTasks(me, new Set(["T-9054"]))).toEqual(["T-9054"]);
+  } finally { for (const id of ["T-9053", "T-9054"]) rmSync(P("tasks", "active", `${id}.md`), { force: true }); }
+  expect(benchSlots({} as any)).toBe(1);
+  expect(benchSlots({ host: { bench_tasks: 2 } } as any)).toBe(2);
+  for (const n of [0, -1, "many", null]) expect(benchSlots({ host: { bench_tasks: n } } as any)).toBe(1);
 });
 
 test("bench lease: pauses other agents' trees, never the measuring agent's ancestors (T-15718)", async () => {
@@ -1347,6 +1407,35 @@ test("bench lease: noop bench refuses a --max outside 1-120 minutes", async () =
   const { benchCmd } = await import("../src/bench");
   expect(await benchCmd(["--max", "5000", "--", "true"])).toBe(2);
   expect(await benchCmd(["--"])).toBe(2);
+});
+
+// `noop bench --help` used to pause every other agent on the host and then fail to find a program named --help
+test.skipIf(process.platform === "win32")("bench lease: options without a command print the usage and pause nobody", async () => {
+  const { benchCmd, registerAgent, unregisterAgent, LEASE_FILE } = await import("../src/bench");
+  const { statSync } = await import("node:fs");
+  const other = Bun.spawn(["sleep", "30"]);
+  registerAgent("T-9061", other.pid);
+  const runDir = () => statSync(dirname(LEASE_FILE())).mtimeMs; // moves when a lease is created, even one already removed
+  const before = runDir();
+  const kill = spyOn(process, "kill"), out = spyOn(console, "log").mockImplementation(() => {}), err = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    for (const flag of ["--help", "-h"]) {
+      out.mockClear();
+      expect(await benchCmd([flag])).toBe(0);
+      expect(out.mock.calls).toEqual([["usage: noop bench [--max <minutes>] -- <command…>"]]);
+    }
+    expect(err).not.toHaveBeenCalled();
+    expect(await benchCmd(["--max", "5", "true"])).toBe(2); // the `--` was forgotten
+    expect(await benchCmd(["cargo", "bench", "--", "--quick"])).toBe(2); // the `--` belongs to the measured command
+    expect(kill.mock.calls.filter(([, sig]) => sig === "SIGSTOP")).toEqual([]);
+    expect(runDir()).toBe(before);
+    expect(await benchCmd(["true"])).toBe(0); // a plain command, and options before `--`, still measure
+    expect(await benchCmd(["--max", "5", "--", "true"])).toBe(0);
+    expect(kill.mock.calls.filter(([pid, sig]) => pid === other.pid && sig === "SIGSTOP")).toHaveLength(2);
+  } finally {
+    kill.mockRestore(); out.mockRestore(); err.mockRestore();
+    unregisterAgent("T-9061", other.pid); other.kill();
+  }
 });
 
 test.skipIf(process.platform === "win32")("bench lease: noop bench pauses a registered agent only for the command", async () => {
@@ -1419,6 +1508,10 @@ test("an update overrides local edits, commits and branches, keeping a copy of e
   writeFileSync(join(dev, "a.ts"), "v1\n");
   await git(dev, "add", "."); await git(dev, "commit", "-qm", "v1"); await git(dev, "push", "-q", "origin", "HEAD:main");
   await $`git clone -q -c core.autocrlf=false ${origin} ${install}`.quiet(); // Git for Windows would check out CRLF
+  const externalDiff = join(root, "external-diff.sh");
+  writeFileSync(externalDiff, "#!/bin/sh\nprintf 'external diff\\n'\n");
+  chmodSync(externalDiff, 0o755);
+  await git(install, "config", "diff.external", externalDiff);
   writeFileSync(join(dev, "a.ts"), "v2\n");
   await git(dev, "commit", "-qam", "v2"); await git(dev, "push", "-q", "origin", "HEAD:main");
   await git(install, "fetch", "-q");

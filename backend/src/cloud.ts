@@ -17,6 +17,7 @@ import { ensureWebClient } from "./webclient";
 import { checkSlack, slackStatus } from "./slack";
 import { discordStatus } from "./discord";
 import { type Event, MEDIA, appendEvent, applyOp, handleOwnerMessage, saveSettings, setMirror, settingsView, status, cancelTask, setHostAuth, updateFleet } from "./server";
+import { dispatchPrAction, getPrSnapshot, hydratePrDetail, onPrsChanged, ownerEditPrTitle, ownerMergePr, ownerOverridePr, refreshPrSnapshot, shouldAutoRefreshPrs } from "./prs";
 
 const base = (cfg: Cfg) => String(cfg.cloud?.url ?? "").replace(/\/$/, "");
 const headers = (cfg: Cfg) => ({ Authorization: `Bearer ${cfg.server?.token}`, "Content-Type": "application/json" });
@@ -79,18 +80,46 @@ export function startCloudBridge(cfg: Cfg) {
   const sameHub = saved.url === base(cfg);
   const seen: string[] = Array.isArray(saved.seen) ? saved.seen : [];
   const saveCursor = () => { try { writeFileSync(cursorFile, JSON.stringify({ url: base(cfg), after, seen: seen.slice(-500) })); } catch {} };
-  let after = sameHub ? Number(saved.after) || 0 : 0, n = 0, busy = false, lastStatus = "", lastShape = "", lastPush = 0, lastSlack = "";
+  let after = sameHub ? Number(saved.after) || 0 : 0, n = 0, busy = false, lastStatus = "", lastShape = "", lastPush = 0, lastSlack = "", lastPrs = "";
   let watchers = 1; // owner clients connected (the Worker reports it); until it says otherwise, assume someone looks
+  let prsPushing = false, prsAgain = false, prsForce = false;
+  const pushPrs = async (force = false) => {
+    if (force) prsForce = true;
+    if (prsPushing) { prsAgain = true; return; }
+    prsPushing = true;
+    try {
+      do {
+        prsAgain = false;
+        const must = prsForce; prsForce = false;
+        const snap = getPrSnapshot();
+        const raw = JSON.stringify(snap);
+        if (!must && raw === lastPrs) continue;
+        const r = await call(cfg, "/api/host/prs", { method: "PUT", body: raw });
+        if (r) lastPrs = raw;
+      } while (prsAgain);
+    } finally {
+      prsPushing = false;
+    }
+  };
+  onPrsChanged(() => { void pushPrs(); });
   // push the dashboard at once when its shape changes (an answered decision must leave "待你决定" at once); live agent
   // activity alone is pushed at most once a minute and only while an owner client is open; an unchanged dashboard
   // every ~15 min (Cloudflare free plan: backend/cloud/src/budget.ts)
+  // One at a time, each with the settings as they are when it goes out: an older snapshot must not land after a newer one.
+  // `inbox` is the last item already handled, so the Worker keeps the saves this snapshot does not have yet.
+  let statePush: Promise<unknown> = Promise.resolve();
+  const pushState = (body: { status?: unknown }): Promise<any> => {
+    const r = statePush.then(() => call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ ...body, inbox: after, settings: settingsView() }) }));
+    statePush = r.catch(() => {});
+    return r;
+  };
   const pushStatus = async (force = false) => {
     const s = status();
     const st = JSON.stringify(s);
     const shape = JSON.stringify({ ...s, active: s.active.map(({ activity: _, ...t }) => t) });
     const due = shape !== lastShape || (watchers > 0 && st !== lastStatus && Date.now() - lastPush > 60_000) || force;
     if (!due) return;
-    const r = await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ status: s, settings: settingsView() }) });
+    const r = await pushState({ status: s });
     if (r) { lastStatus = st; lastShape = shape; lastPush = Date.now(); if (typeof r.watchers === "number") watchers = r.watchers; }
   };
   // housekeeping every few seconds: mirror events up, push the dashboard (both cost nothing when nothing changed)
@@ -102,6 +131,8 @@ export function startCloudBridge(cfg: Cfg) {
       const sk = JSON.stringify([slackStatus(), discordStatus()]);
       await pushStatus(n++ % 300 === 0 || sk !== lastSlack); // a forced re-push every ~15 min; the Worker skips unchanged writes
       lastSlack = sk;
+      // Keep PR snapshot fresh only while an owner client is watching (0 requests/day when nobody is looking)
+      if (watchers > 0 && shouldAutoRefreshPrs()) void refreshPrSnapshot(loadConfig()).then(() => pushPrs()).catch(() => {});
       if (!live && Date.now() - lastDrain > 60_000) void drain(); // no socket: poll the inbox once a minute
     } catch (err) { console.error(`cloud bridge: ${err}`); }
     busy = false;
@@ -135,9 +166,42 @@ export function startCloudBridge(cfg: Cfg) {
       await updateFleet();
     } else if (it.type === "slack_check") { // Settings → Slack → Check: the result rides on the Slack status, pushed when it changes
       await checkSlack(loadConfig()).catch((e) => console.error(`slack check: ${e}`));
+    } else if (it.type === "pr_refresh") {
+      await refreshPrSnapshot(loadConfig(), { force: it.force === true, repo: typeof it.repo === "string" ? it.repo : undefined }).catch((e) => console.error(`pr refresh: ${e}`));
+      await pushPrs(true);
+    } else if (it.type === "pr_detail") {
+      after = it.seq; saveCursor();
+      void hydratePrDetail(loadConfig(), String(it.repo ?? ""), Number(it.number))
+        .catch((e) => console.error(`pr detail: ${e}`))
+        .finally(() => { void pushPrs(true); });
+      return;
+    } else if (it.type === "pr_merge") {
+      // Advance cursor and run concurrently so a slow chat turn or repo refresh never delays an owner's PR merge.
+      after = it.seq; saveCursor();
+      void ownerMergePr(loadConfig(), it)
+        .catch((e) => console.error(`pr merge: ${e}`))
+        .finally(async () => { await pushPrs(true); await pushStatus(true); });
+      return;
+    } else if (it.type === "pr_title") {
+      after = it.seq; saveCursor();
+      void ownerEditPrTitle(loadConfig(), it)
+        .catch((e) => console.error(`pr title: ${e}`))
+        .finally(async () => { await pushPrs(true); await pushStatus(true); });
+      return;
+    } else if (it.type === "pr_override") {
+      after = it.seq; saveCursor();
+      void ownerOverridePr(loadConfig(), it)
+        .catch((e) => console.error(`pr override: ${e}`))
+        .finally(async () => { await pushPrs(true); await pushStatus(true); });
+      return;
+    } else if (it.type === "pr_action") {
+      await dispatchPrAction(loadConfig(), it).catch((e) => console.error(`pr action: ${e}`));
+      await pushPrs(true);
+      await pushStatus(true);
     } else if (it.type === "settings") {
       await saveSettings(it.patch);
-      await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ settings: settingsView() }) });
+      after = it.seq; saveCursor();
+      await pushState({});
     }
     after = it.seq; saveCursor();
   };

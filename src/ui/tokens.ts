@@ -2,9 +2,10 @@
  * Noop's design tokens: the one place for sizes, the corner-radius ladder, spacing, type and the floating glass.
  * Colors live in `theme.ts` (from `theme.json`); components in `controls.tsx` read only these.
  */
-import type { ViewStyle } from "nsh";
+import type { TextStyle, ViewStyle } from "nsh";
 import { platform } from "nsh";
 import { alpha, colors } from "./theme";
+import { clearComposerGlass } from "./glass";
 
 /** A touch screen: 44-point targets. */
 export const touch = !(platform.idiom === "desktop" || platform.idiom === "mac");
@@ -22,9 +23,13 @@ export const size = {
   field: touch ? 44 : 32,
   control: touch ? 44 : 32,
   controlSm: touch ? 36 : 24,
-  row: touch ? 44 : 34,
-  bar: touch ? 56 : 52,
-  sidebar: 288,
+  /** The round close button of a dialog's header; on a touch screen it takes presses over `control`. */
+  close: touch ? 32 : 28,
+  /** A composer's round send button, and so the height of its one line of text. */
+  send: touch ? 44 : 36,
+  row: touch ? 44 : 32,
+  bar: touch ? 56 : 48,
+  sidebar: 256,
   column: 880,
 };
 
@@ -34,10 +39,10 @@ export const size = {
  */
 export const font = touch
   ? ({ key: 12, badge: 12, xs: 13, sm: 15, md: 17, lg: 20 } as const)
-  : ({ key: 12, badge: 12, xs: 12, sm: 14, md: 16, lg: 17 } as const);
+  : ({ key: 11.5, badge: 11.5, xs: 12, sm: 13.5, md: 15, lg: 17 } as const);
 export const leading = touch
   ? ({ key: 16, badge: 16, xs: 18, sm: 20, md: 22, lg: 25 } as const)
-  : ({ key: 16, badge: 16, xs: 16, sm: 20, md: 22, lg: 24 } as const);
+  : ({ key: 16, badge: 16, xs: 16, sm: 19, md: 22, lg: 24 } as const);
 
 /** What moves with a control's size: its height, side padding, gaps, glyph and type. Shared by every control. */
 export const controlMetrics = (sm: boolean) =>
@@ -47,12 +52,12 @@ export const controlMetrics = (sm: boolean) =>
 
 /**
  * The corner-radius ladder, largest first: the composer, then fields, then buttons and rows, then icon buttons, then
- * badges and keys. Restrained on purpose: a small button never gets a pill.
+ * badges and keys. Restrained on purpose: a small button never gets a pill; only a dialog's close button is round.
  */
 export const corner = {
   composer: 24,
   /** Round compact control plus its uniform four-point inset. */
-  composerCompact: (touch ? 44 : 36) / 2 + 4,
+  composerCompact: size.send / 2 + 4,
   /** A sheet or an iOS menu: the softest floating surface, as the system's. */
   sheet: 24,
   /** A centered dialog (the settings editors). */
@@ -116,13 +121,6 @@ export const glass = (tint: string, cornerRadius: number): ViewStyle => ({
     : { backgroundColor: alpha(tint, 0.55), glassEffect: "regular" as const, backdropFilter: "blur(20px)" }),
 });
 
-/**
- * A card that lies on Windows' see-through window (a decision in the timeline, nothing scrolling under it): its fill
- * thinned so the Acrylic shows through, as the pane it sits in does. No blur of its own: the material under it is
- * already blurred. Elsewhere the fill as given.
- */
-export const seeThrough = (fill: string): string => (platform.os === "windows" ? alpha(fill, 0.55) : fill);
-
 /** iOS 26 and later draw Liquid Glass; earlier iOS falls back to a blur. */
 export const iosGlass = platform.os === "ios" && Number.parseFloat(platform.version) >= 26;
 
@@ -141,20 +139,41 @@ export const menuGlass = (tint: string, cornerRadius: number): ViewStyle => ({
 });
 
 /**
- * The floating surface of a message composer, which the conversation scrolls under. On iOS 26 it is the bare native
- * glass, as `menuGlass`: iOS draws a view's background over its glass (NSH #866), so any fill there veils the
- * material, and the glass draws its own edge, so it takes no hairline or shadow either. Earlier iOS keeps the blur
- * with a light tint; the desktops keep their tinted glass.
+ * The floating surface of a message composer, which the conversation scrolls under (`clearComposerGlass`): tinted glass with
+ * a hairline for the capsule's edge, and no fill over it.
  */
 export const composerGlass = (active = false): ViewStyle => ({
-  ...glass(colors.field, corner.composer),
-  // Keep the material, fill, border and overflow mask on the same curve.
-  // Use the same circular outline for the compact pill and expanded field.
-  borderCurve: "circular",
-  ...(platform.os === "ios" ? { backgroundColor: iosGlass ? "transparent" : alpha(colors.field, 0.25) } : {}),
-  boxShadow: iosGlass ? "none" : "0 4px 16px rgba(0,0,0,0.06)",
-  borderWidth: platform.os === "ios" || platform.os === "macos" ? 0 : 1,
-  borderColor: alpha(colors.text, active ? 0.22 : 0.1),
-  transitionProperty: "border-color",
+  ...clearComposerGlass(corner.composer, active),
+  transitionProperty: "background-color, border-color",
   transitionDuration: duration.quick,
+});
+
+/**
+ * A one-line composer that grows with its text (a pull request's, a task's), at rest the same pill as the channel's
+ * compact one: the field beside the send button, four points inside the glass all around.
+ */
+export const composerRow = (active = false): ViewStyle => ({
+  flexDirection: "row",
+  alignItems: "flex-end",
+  gap: 8,
+  paddingLeft: 18,
+  paddingRight: 4,
+  paddingVertical: 4,
+  ...composerGlass(active),
+  borderRadius: corner.composerCompact,
+});
+
+/** The field in a `composerRow`: one line is as high as the send button, so its text is level with the arrow. */
+export const composerField = (): TextStyle => ({
+  flex: 1,
+  minWidth: 0,
+  minHeight: size.send,
+  paddingHorizontal: 0,
+  // Windows: its font's ink sits low in the line, as in the channel's composer
+  ...(platform.os === "windows" ? { paddingTop: 5.5, paddingBottom: 8.5 } : { paddingVertical: touch ? 10 : 7 }),
+  fontSize: touch ? size.text : 15,
+  lineHeight: touch ? 24 : 22,
+  color: colors.text,
+  borderWidth: 0,
+  backgroundColor: "transparent",
 });

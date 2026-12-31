@@ -1,13 +1,13 @@
 import "./test-isolation";
 // noop core — shared files as the world (stigmergy; synced via the owner's Worker, backend/src/sync.ts), task queue, agent runner, journal, memory.
 import { OFFLINE_AFTER_MINUTES } from "../cloud/src/budget";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync, appendFileSync } from "node:fs";
 import { homedir, networkInterfaces } from "node:os";
 import { machineName } from "./machine";
 import { simulatorFault, simulatorFaultSince } from "./simulator";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import * as sync from "./sync";
-import { recoverMemory, snapshotMemory } from "./integrity";
+import { isDamaged, recoverMemory, snapshotMemory } from "./integrity";
 import { BUILTIN_ROUTINES } from "./builtin-routines";
 
 /** Framework code (this repo, self-updating). */
@@ -104,11 +104,42 @@ export const hasRemote = async () => (await sync.syncMode()) === "remote";
 
 export const pull = (opts?: Parameters<typeof sync.pull>[0]) => locked(() => _pull(opts));
 /** Apply remote changes to DATA (remote wins on paths edited on both sides, except mergeable appends). */
-export const _pull = (opts?: Parameters<typeof sync.pull>[0]): Promise<boolean> => sync.pull(opts);
+export const _pull = async (opts?: Parameters<typeof sync.pull>[0]): Promise<boolean> => {
+  collectNotes(); // first: the pull may bring the deletion of that path, and the remote side wins
+  const ok = await sync.pull(opts);
+  collectNotes(); // and those other machines pushed
+  return ok;
+};
+
+/** Files among the open tasks that have no `id` are not tasks. An agent adds a note to a task that has just moved to another
+ *  folder, and its append creates a new file holding only that note. Requeued like a task, one became
+ *  tasks/inbox/undefined.md, which nothing reads (2026-12-29, T-17778). Set them aside as tasks/notes/<task>-<hash>.md before
+ *  anything walks these folders or writes the task's file there; joinNotes (cli.ts) adds them to the task. The name comes
+ *  from the text, so two machines that see the same file make the same note. */
+export function collectNotes() {
+  for (const folder of ["inbox", "active", "waiting", "blocked"]) for (const p of list(P("tasks", folder), /^T-.*\.md$/)) try {
+    if (readDoc(p).meta.id) continue;
+    const raw = readFileSync(p), note = raw.toString("utf8").trim();
+    if (!note || isDamaged(p, raw)) continue; // being written, or torn by a crash: sync reports those
+    const name = `${fileId(p)}-${Bun.hash(note).toString(36)}.md`, dest = P("tasks", "notes", name);
+    const known = existsSync(dest);
+    mkdirSync(dirname(dest), { recursive: true });
+    renameSync(p, dest); // not a copy: a command still writing to the file goes on writing to the note
+    const first = note.split("\n").find((l) => l.trim() && l !== "---")?.slice(0, 120) ?? "";
+    if (!known) journal(hostName(loadConfig()), L(`📎 tasks/${folder}/${fileId(p)}.md is not a task (no id): kept as tasks/notes/${name}, not queued: ${first}`,
+      `📎 tasks/${folder}/${fileId(p)}.md 不是任务（没有编号），已存为 tasks/notes/${name}，不会排队执行：${first}`));
+  } catch (e) {
+    // moved by another process meanwhile, or held open by one (Windows): the next pass looks again
+    if (!["ENOENT", "EBUSY", "EPERM", "EACCES"].includes((e as { code?: string }).code ?? "")) throw e;
+  }
+}
 
 /** Commit every local change via the Worker's compare-and-swap; false if we lost a race (or are offline). */
 export const commitPush = (msg: string, opts?: { force?: boolean }) => locked(() => _commitPush(msg, opts));
-export const _commitPush = (msg: string, opts?: { force?: boolean }): Promise<boolean> => sync.commitPush(msg, opts);
+export const _commitPush = (msg: string, opts?: { force?: boolean }): Promise<boolean> => {
+  collectNotes(); // a conflict pulls inside the commit
+  return sync.commitPush(msg, opts);
+};
 
 /** Discard local edits and re-pull. */
 export const resetToUpstream = () => sync.resetToUpstream();
@@ -569,7 +600,7 @@ export function onlineWorkers(cfg: Cfg): HostBeat[] {
   return onlineHosts(cfg).filter((h) => h.host === local ? !workerDisabled(cfg) : !h.worker_disabled);
 }
 
-const reqList = (s?: string) => (s ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+export const reqList = (s?: string) => (s ?? "").split(",").map((x) => x.trim()).filter(Boolean);
 
 /** Should this host leave the task for a preferred, currently-online host? */
 function yieldToPreferred(meta: Record<string, string>, caps: string[], cfg: Cfg): boolean {
@@ -630,21 +661,23 @@ function yieldHeavy(meta: Record<string, string>, cfg: Cfg, myLoad: number, heav
  *  queue, it waits behind the others like any task.
  *  A task that requires `bench` is NOT exclusive any more (T-15718): it held the host for its whole run while it mostly
  *  read code and built, and every Linux/Windows-VM task queued behind it. Bench tasks run one at a time per host
- *  (`benchRunning`, so measurements never overlap, T-13698) beside ordinary tasks, and isolate each measurement with
- *  `noop bench -- <cmd>` (backend/src/bench.ts), which pauses the other agents for that command only. */
+ *  (`benchSlots` allows more) beside ordinary tasks, and isolate each measurement with `noop bench -- <cmd>`
+ *  (backend/src/bench.ts), which pauses the other agents for that command only, so measurements never overlap (T-13698). */
 export const isExclusive = (meta: Record<string, string>): boolean => meta.weight === "exclusive";
 
-/** A measurement task: needs the quiet `bench` host and runs one at a time there. */
+/** A measurement task: needs the quiet `bench` host. */
 export const isBench = (meta: Record<string, string>): boolean => reqList(meta.requires).includes("bench");
 
-/** The bench task currently running on this host, if any: no second one starts beside it. */
-export function benchRunning(host: string, ids?: Set<string>): string | null {
-  for (const p of list(P("tasks", "active"), /^T-.*\.md$/)) {
-    const m = readDoc(p).meta;
-    if (m.claimed_by === host && isBench(m) && (!ids || ids.has(m.id))) return m.id;
-  }
-  return null;
-}
+/** The bench tasks currently running on this host. */
+export const benchTasks = (host: string, ids?: Set<string>): string[] =>
+  list(P("tasks", "active"), /^T-.*\.md$/).map((p) => readDoc(p).meta)
+    .filter((m) => m.claimed_by === host && isBench(m) && (!ids || ids.has(m.id))).map((m) => m.id);
+export const benchRunning = (host: string, ids?: Set<string>): string | null => benchTasks(host, ids)[0] ?? null;
+
+/** How many bench tasks may run side by side here: `[host] bench_tasks` in config.local.toml, one unless the machine says
+ *  otherwise. Measurements stay serial whatever the number: `noop bench` has one lease per host and pauses every other
+ *  agent, another bench task included. */
+export const benchSlots = (cfg: Cfg): number => Math.max(1, Math.floor(Number(cfg.host?.bench_tasks) || 1));
 
 /** The exclusive task currently running on this host, if any (the tick loop starts nothing else while it runs). */
 export function exclusiveRunning(host: string, ids?: Set<string>): string | null {
@@ -664,7 +697,7 @@ export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true, running = 0, canS
   const cands = list(P("tasks", "inbox"), /^T-.*\.md$/)
     .map((p) => ({ p, m: readDoc(p).meta }))
     // the planner decides where a task runs first; unplanned tasks wait for it (at most plan_wait_minutes)
-    .filter(({ m }) => (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && chooseCli(m, cfg) && !yieldToPreferred(m, caps, cfg) && !yieldToPriority(m, cfg) && !yieldHeavy(m, cfg, myLoad, heavyOk) && !(benchBusy && isBench(m)) && canStart(m))
+    .filter(({ m }) => m.id && (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && chooseCli(m, cfg) && !yieldToPreferred(m, caps, cfg) && !yieldToPriority(m, cfg) && !yieldHeavy(m, cfg, myLoad, heavyOk) && !(benchBusy && isBench(m)) && canStart(m))
     .sort((a, b) => (rank[a.m.priority] ?? 2) - (rank[b.m.priority] ?? 2) || a.p.localeCompare(b.p));
   const top = cands[0];
   if (!top) return null;
@@ -679,6 +712,7 @@ export const atFollowupLimit = (meta: Record<string, string | undefined>, cfg: C
 /** Move inbox → active and push. The Worker's compare-and-swap commit is the distributed lock between machines. */
 export const claim = (path: string, host: string) => locked(() => _claim(path, host));
 async function _claim(path: string, host: string): Promise<string | null> {
+  collectNotes(); // the claim writes active/<id>.md over whatever is there
   if (!existsSync(path)) return null;
   const raw = readFileSync(path);
   const { meta, body } = readDoc(path);
@@ -805,16 +839,21 @@ export function readTail(p: string, tail = 12000): string {
 export const MEMORY_KEEP = ["focus.md", "owner.md", "principles.md"];
 /** memory/ for every task and judge prompt. Kept files go last, in MEMORY_KEEP order, so principles.md is the last one cut.
  *  At 12000 characters the window held focus.md (9.4k) and owner.md whole and only the first ~1000 characters of
- *  principles.md (15.9k): the judge decided with almost none of the owner's principles (T-16282, 2026-12-20). */
-export const MEMORY_BUDGET = 16000;
-export const readMemory = () => readAll(P("memory"), MEMORY_BUDGET, MEMORY_KEEP);
+ *  principles.md (15.9k): the judge decided with almost none of the owner's principles (T-16282, 2026-12-20).
+ *  work-style.md is where the owner's standing instructions from chat go; it sorts last by name, so it is the next file kept
+ *  whole. At 16000 most of it was cut, and a machine whose Claude does not load rules.md broke rules nobody had shown it:
+ *  12 of 47 NSH PRs from that machine named no model in their commits, 1 of 41 from one that loads it (T-17529, 2026-12-28). */
+export const MEMORY_BUDGET = 28000;
+export const readMemory = (loaded = "") => readAll(P("memory"), MEMORY_BUDGET, loaded ? [] : MEMORY_KEEP, loaded);
 
 /** policies/ for every task and judge prompt. autonomy.md holds the must-ask list and the hard limits, and it sorts first by
  *  name, so once the folder outgrew the old 12000-character window it was the file cut away whole (15.5k on 2026-12-20,
- *  T-16282): keep it, and give the folder room for the rest. */
+ *  T-16282): keep it. Every policy is in force for every task, so the budget only guards against a runaway file: raised
+ *  just past the folder's size it was outgrown again within days (22.5k on 2026-12-28, 27.8k on 2026-12-31), and each time
+ *  whole rules were missing from every prompt. */
 export const POLICY_KEEP = ["autonomy.md"];
-export const POLICY_BUDGET = 18000;
-export const readPolicies = () => readAll(P("policies"), POLICY_BUDGET, POLICY_KEEP);
+export const POLICY_BUDGET = 40000;
+export const readPolicies = (loaded = "") => readAll(P("policies"), POLICY_BUDGET, POLICY_KEEP, loaded);
 
 /** Append-only logs (merged by line union across hosts) and archives of superseded entries: never inlined into a prompt
  *  or rules.md, only named, so they do not crowd out the files in force. */
@@ -825,18 +864,23 @@ export const isMemoryArchive = (name: string) => /archive/i.test(name);
  *  that outgrows its budget does not lose whole files (the alphabetically first ones) without a trace. Files named in
  *  `keep` go last, in that order, so the cut takes the other files first instead of whichever sort first by name.
  *  Logs and archives are skipped (named only). A kept file that is cut loses its end, not its start: principles.md opens
- *  with its standing rules, and a tail cut had left every prompt with only its closing statistics (T-12079). */
-export function readAll(dir: string, tail = 12000, keep: string[] = []): string {
+ *  with its standing rules, and a tail cut had left every prompt with only its closing statistics (T-12079).
+ *  `loaded` is text the reader already has (rules.md, see loadedRules in rules.ts): a file found whole in it is named
+ *  instead of repeated, except the kept ones. */
+export function readAll(dir: string, tail = 12000, keep: string[] = [], loaded = ""): string {
   const rank = (name: string) => keep.indexOf(name); // -1 for the rest: they stay first, in name order
   const skipped: string[] = [];
+  const known: string[] = [];
   const files = list(dir).filter((p) => {
     const name = basename(p);
     if (!keep.includes(name) && (MEMORY_LOGS.has(name) || isMemoryArchive(name))) { skipped.push(name); return false; }
+    if (loaded && !keep.includes(name) && loaded.includes(readFileSync(p, "utf8").trim())) { known.push(name); return false; }
     return true;
   });
   const parts = files.map((p) => ({ name: basename(p), text: `### ${basename(p)}\n${readFileSync(p, "utf8").trim()}` }))
     .sort((a, b) => rank(a.name) - rank(b.name));
-  const skipNote = skipped.length ? `[not inlined (logs and archives): ${skipped.join(", ")}; read them in ${dir}]\n` : "";
+  const skipNote = (skipped.length ? `[not inlined (logs and archives): ${skipped.join(", ")}; read them in ${dir}]\n` : "")
+    + (known.length ? `[in force, already in your user instructions (~/.claude/CLAUDE.md imports rules.md, where each starts with its path in brackets): ${known.join(", ")}; if you do not see them there, read them in ${dir} before you start]\n` : "");
   const joined = parts.map((x) => x.text).join("\n\n");
   if (joined.length <= tail) return skipNote + joined;
   const cut = joined.length - tail;
@@ -866,8 +910,22 @@ export function readAll(dir: string, tail = 12000, keep: string[] = []): string 
 
 /** The hub's daily journal files; agents may leave other notes in journal/ that sort after them by name. */
 export const JOURNAL_DAY = /^\d{4}-\d{2}-\d{2}\.md$/;
-export const recentJournal = (days = 2) =>
-  list(P("journal"), JOURNAL_DAY).slice(-days).map((p) => readFileSync(p, "utf8").slice(-4000)).join("\n");
+/** Scheduler bookkeeping, about a third of the journal's lines and nothing an agent can act on: tasks parked, planned,
+ *  requeued or handed between machines, routines queued or skipped, usage limits, daemon restarts, chat reconnects (a wait
+ *  of 600 s is a rejected token, which someone must fix). Matched by wording, not by emoji alone: ↩️ also marks a card the judge sent back or an agent withdrew, ↻ a rerun with the owner's follow-up. */
+const JOURNAL_NOISE = new RegExp("^- [\\d:]+ `[^`]*` (?:" + [
+  "🅿️ \\S+ parked until", "🧭 \\S+ planned:", "♻️ (?:requeued|dropped the stale claim)", "💾 ",
+  "↩️ (?:took back|收回|dropped the queued copy|删除 \\S+ 的排队副本|\\S+?[:：] ?(?:dropped this run|本次运行的结果不采用))",
+  "⏰ (?:routine `[^`]*`(?: skipped:| →|: \\S+ supersedes)|\\S+ (?:wait over|等待结束))",
+  "↻ \\S+ requeued \\(", "⏸ \\d", "🔄 daemon self-update", "🟢 daemon started", "\\S+ hit usage limit", "⚠️ (?:Discord|Slack) connection .*reconnecting in (?!600s)",
+].join("|") + ")", "u");
+export const recentJournal = (days = 2, tail = 3500) =>
+  list(P("journal"), JOURNAL_DAY).slice(-days).map((p) => {
+    const text = readFileSync(p, "utf8").split("\n").filter((l) => !JOURNAL_NOISE.test(l)).join("\n");
+    if (text.length <= tail) return text;
+    const end = text.slice(-tail);
+    return end.slice(end.indexOf("\n") + 1) || end; // start on a whole line
+  }).join("\n");
 
 export function precedents(n = 30): string {
   // the latest answers, not the last file names: by name every P-… batch and D-C… card sorts after every D-0… card
@@ -881,6 +939,10 @@ export function precedents(n = 30): string {
 /** The GitHub login `backend/templates/config.toml` ships with. It is a real account, so signing "@your-github" pings a stranger
  *  on every comment an instance posts before its owner edits [owner] github. */
 const TEMPLATE_GITHUB = "your-github";
+
+/** The Claude model Noop runs when config.toml names none ([clis.claude] / [judge] model). One place, so a Noop
+ *  update moves every install that did not pin a model; the template leaves it unset for that reason. */
+export const DEFAULT_CLAUDE_MODEL = "claude-opus-5-6";
 
 /** "claude-opus-5-5" → "Opus 5.5"; other models by their id; none known → "AI agent". */
 export function modelLabel(model?: string): string {

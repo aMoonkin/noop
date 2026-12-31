@@ -6,15 +6,19 @@ legible. When a change here and the code disagree, fix one of them in the same c
 
 ## The window
 
-- The window's background is the system's material behind it, set in `nsh.json` (`window.backdrop`) so Windows has it
-  when the window is made (a backdrop set later does not make the window see-through there). At startup the app picks
-  the platform's material: macOS `sidebar`, Windows `popover` (Acrylic). Windows' Mica only tints the window with the
-  wallpaper and never shows what is behind it, so it does not give the see-through look.
-- `windowMaterial` in `App.tsx` is true on the desktops that have one (macOS, Windows). Linux has none: everything
-  there stays opaque.
+- On Windows the window's background is the system's material behind it, set in `nsh.json` (`window.backdrop`) so Windows
+  has it when the window is made (a backdrop set later does not make the window see-through there). At startup the app
+  picks `popover` (Acrylic). Windows' Mica only tints the window with the wallpaper and never shows what is behind it, so
+  it does not give the see-through look.
+- macOS and Linux windows are opaque, and macOS drops the material at startup. A window with a material makes the window
+  server draw and blur every window under it on each frame: a scroll ran at about 55 frames a second instead of about 118
+  on an M3. For the same reason no glass is as large as the window or a pane; keep it to the composer, pills and buttons.
+  The base and the pane are plain fills (`macWindowBase`, `macPaneFill` in `src/ui/glass.ts`), picked to match what glass
+  over `colors.sidebar` and `colors.background` gave: pick them again when those colors change.
 - No opaque fill may sit between the material and the content. On Windows the app root is transparent once signed in,
   and the pages that show the material (`seeThrough`: the channel, and the team settings on Windows) turn off
-  `NavPage`'s `contentBackground`, whose default fill is the window's color.
+  `NavPage`'s `contentBackground` on every desktop. Its default fill is the system window's color, not the theme's: on
+  macOS a neutral `#1e1e1e` in the dark appearance, lighter than the cards on it.
 - Opacity is decided by layers, and layers multiply. The window's tint (`colors.sidebar`) is the one strong layer;
   the chat pane over it adds only a thin layer of `colors.background`, so the sidebar and the pane read as equally
   see-through. Changing how transparent the window looks means changing the window's tint, not each surface.
@@ -25,19 +29,38 @@ legible. When a change here and the code disagree, fix one of them in the same c
   | Chat pane, over the tint | `colors.background` at 0.25 dark / 0.3 light |
   | Pane rim | `colors.text` at 0.12 dark / 0.08 light: kept firm so the pane's edge stays clear |
 
-  macOS draws Liquid Glass instead (clear glass for the pane) and keeps its own values.
+
+## Pages on phones
+
+- Every color of a page comes from `theme.json`. Never write a system grey (`#1c1c1e`, `#f2f2f2`) next to theme colors: the
+  palette has its own hue, and the two show as patches.
+- Depth goes one way: a card is always a step above its page (lighter in the dark appearance, white on a grey page in the
+  light one), never below it.
+- A page and its system header take one color (`pageColor`, passed as `headerStyle`), so no seam shows under the title.
+  Android's own header is a Material grey that is off the palette.
+- Settings pages use `groupedPage` / `groupedCard`. Rows of every kind (`SetRow`, `SettingsRow`, `SettingsChoices`) share
+  one side inset (16) and one label size (16).
+- A settings tile's icon says what the section is (people, a schedule, a key, a package). Two sections never share one glyph
+  unless they are the same kind of thing.
+- A phone's browser is a phone: what depends on fingers reads `touch` (`tokens.ts`), not `platform.os`, which is `web`
+  there. Its sheets are nearly opaque, as Android's: the dimmed page behind turns a light glass sheet grey.
 
 ## Transparency is always frosted
 
-- Anything see-through that content can pass under is blurred: a translucent fill alone lets text show through and
-  mix with what is on top. Use `glass()` (`tokens.ts`): a tinted fill with `backdropFilter: "blur(20px)"`, Liquid
-  Glass where the platform draws it. Small overlays on images take `blur(12px)`.
-- The composer, the notices over the timeline (back to bottom, sent) and the image viewer's controls are frosted on every platform that draws a backdrop (Windows included). Only Linux and Android
-  before 12 draw none, and there these surfaces stay opaque.
+- Floating pills and notices over the timeline (`↓ N 条新消息`, `回到底部`, `已发送`) use **X-grade clear Liquid Glass** (`clearGlassPill` in `src/ui/glass.ts`): on iOS 26+ and macOS 26+, `glassEffect: "clear interactive"` with `backgroundColor: "transparent"`, `borderWidth: 0`, `boxShadow: "none"`, `borderCurve: "circular"`, and a calibrated `glassTintColor` — never an opaque fill over `"regular"`, which turns glass milky grey. On macOS the neutral pills use `"regular"`: with Reduce Transparency on, macOS draws `"clear"` as an opaque dark grey that text cannot be read on.
+- The composer and the `↓ N 条新消息` / `回到底部` pill are **always glass** wherever the system draws it. Nothing is filled over the material: a wash of the theme's color, however useful for contrast, turns glass into a flat slab. Contrast comes from `"regular"`, which blurs the text behind, and from `glassTintColor`; the unread pill's blue is a tint too. The composer adds a hairline, without which it has no edge on a white page. `tests/glass.test.tsx` fails when a fill comes back, a tint gets close to solid, or the chat page paints over either surface.
+- The composer's send button is black glass (`sendGlass`; white in the dark appearance): the color is the tint, pure black (white) at 0.88, with no fill; at 0.8 the white composer behind turns it gray. It is the one glass control that lies on glass, as the composer's main action. Without Liquid Glass it is the solid circle.
+- Merge is the same glass everywhere (a message's pull request row, the pull request page, the confirm dialog and the iPhone sheet): `liquidGlassButton("success")`, a light green tint with a green label (`glassSuccessInk`), never white on a solid green block. A row in a message is quiet, and a solid block of color shouts over it. The same test holds it.
+- The phone's sidebar sheet, a whole page of rows, is `"regular"` glass or a blur under a wash of the theme's color at about 0.8: a tint alone leaves the text behind readable between the lines.
+- On earlier macOS/iOS, Web and Android 12+, floating surfaces fall back to `backdropFilter: "blur(24px) saturate(1.6)"` with a crisp specular rim. Only Linux and Android before 12 draw none, and there these surfaces stay opaque.
+- Desktop floating panes (`paneGlass`) use directional top/bottom specular light catch (`paneGlassEdge`) and adjacent split columns use a two-line bevel (`sidebarBevel`). Selected sidebar and list rows use `selectedGlass()` (`regular interactive` on macOS 26+, specular-lit layered pill elsewhere).
 - A popup's layer (menus, the account menu) does not see the window under it on Windows, so a blur there has nothing
   to blur. Popups stay all but opaque (0.96) on Windows; the blur is kept for when the runtime draws it.
 - Surfaces that lie directly on the system material (the window tint, the chat pane) need no blur of their own: the
   material is already blurred.
+- A card on the see-through chat pane (macOS, Windows) is a wash (`cardFill`), not the `card` color, opaque or thinned:
+  the pane is already near that color, so on macOS an opaque card came out darker than the pane in the dark appearance,
+  and a thinned one disappears into it.
 
 ## Edges and fades
 
@@ -49,6 +72,10 @@ legible. When a change here and the code disagree, fix one of them in the same c
 - A fade runs straight into the element after it, with no gap: the sidebar's account row sits right under the list's
   fade.
 - An edge with a hairline (a page header's bottom border, a dialog header with a border) needs no fade.
+- Text that is cut short ("Show more") fades into the surface it lies on; it is never cut through a line, and no hairline
+  parts it from its button. The button is there only when enough is hidden to be worth a press (`DESC_SLACK`).
+- What scrolls under a floating composer fades into the page before the window's edge, or cut lines of text show below the
+  capsule. On an opaque page a gradient of the page's color does it (`pr-composer-scrim`), with no mask on the scroll.
 - A view takes one mask. A scroll that fades at both ends takes the top fade on a view around it and the bottom fade
   on itself.
 
@@ -74,6 +101,10 @@ legible. When a change here and the code disagree, fix one of them in the same c
   which reads as pressed or disabled.
 - A text field's focus strengthens its edge (`fieldFocus`) and draws no ring. Buttons, switches and chips keep the
   keyboard focus ring (`focusRing`): they have no caret to show where the focus is.
+- `focusRing` goes on `focusVisibleStyle`, never on `focusStyle`: Tab and the keys bring the ring up, while a click or a
+  dialog that opens draws none.
+- A dialog that is only for reading (a report, the shortcuts) opens with `autoFocus={false}`, so that no toolbar button
+  takes the focus and Space presses none; Tab moves into it. Any other dialog focuses its first control, a field if it can.
 
 ## Menus
 
@@ -82,6 +113,8 @@ legible. When a change here and the code disagree, fix one of them in the same c
   12 pt `detail` under it, `right` for a shortcut or a value, and a choice's check on the trailing side (`checked`).
 - A group inside a menu takes a `MenuLabel` title and is parted from the next by a `MenuSep`.
 - A custom menu that cannot use `MenuRow` (the account menu's segments) takes its measures from `menuRow`.
+- On macOS 26+ the menu is glass with no fill, and it draws its own hairline and a faint shadow (`menuPopup`): a popup's
+  window has no shadow, so without them the menu lies flat on a white page. `tests/glass.test.tsx` holds it.
 - A menu never lays out the choices of a submenu in itself: the row shows the current value and a chevron, and the choices
   open from it (the account menu's language). Appearance is the exception, as it is one short control: segments.
 - On iOS the account menu is the system's glass sheet. What lies on it is a wash of the text color (`Section` and

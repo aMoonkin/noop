@@ -1,9 +1,3 @@
-- New Briefing: the conclusions worth reading, gathered in one place.
-- On Mac, the chat floats as a glass pane under a compact title bar.
-- A redrawn app icon.
-- Updates show their release notes before you install them.
-- Switch between recent reports, and zoom a report with Shift+Esc.
-- Sending from history keeps your reading place, and only others' messages count as new.
-- The Memory page folds archived memory and older precedents.
-- iPhone settings are split into pages.
-- Other fixes and improvements.
+- Liquid Glass is back: the message box and the new-messages button show the system's glass again instead of a flat color, on iPhone, iPad and Mac.
+- A lighter Merge button: Merge is now green glass, in a conversation, on the pull request page and in its confirmation.
+- Easier to read in the dark: the message box is tinted a little more, so messages passing behind it do not compete with what you type.

@@ -2,6 +2,7 @@
 // which may be what is broken) with the error, logs and environment; it diagnoses, fixes, verifies, and
 // if framework code changed, pushes a branch + PR so every machine gets the fix. Inspired by Omarchy's
 // "something's wrong → ask AI to fix it" integration.
+import { agyRule, restrictedPushGates } from "./gates";
 import { $ } from "bun";
 import { codexMessages } from "./codex-output";
 import { agyInputMessage, agyMessages } from "./agy-output";
@@ -55,10 +56,11 @@ End with one \`\`\`json block: {"fixed": true|false, "summary": "...", "owner_ac
 
 /** The argv for a medic run on `cli`. */
 export function medicCommand(cli: string): string[] {
-  if (cli === "claude") return ["claude", "-p", "--output-format", "text", "--permission-mode", "bypassPermissions", "--disallowedTools", "Bash(git push --force:*)", "Bash(git push -f:*)", "Bash(rm -rf /:*)", "Bash(rm -rf ~:*)"];
+  if (cli === "claude") return ["claude", "-p", "--output-format", "text", "--permission-mode", "bypassPermissions", "--disallowedTools", ...restrictedPushGates(["--force", "-f"]), "Bash(rm -rf /:*)", "Bash(rm -rf ~:*)"];
   if (cli === "codex") return ["codex", "exec", "--json", "--skip-git-repo-check", "--approve-for-me", "-c", "sandbox_workspace_write.network_access=true", "-"];
+  const deny = [...restrictedPushGates(["--force", "-f"]).map(agyRule).filter((r): r is string => !!r), "command(rm -rf /)", "command(rm -rf ~)"];
   return ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--dangerously-skip-permissions", "--disable-slash-commands",
-    "--settings", JSON.stringify({ permissions: { deny: ["command(git push --force)", "command(git push -f)", "command(rm -rf /)", "command(rm -rf ~)"] } })];
+    "--settings", JSON.stringify({ permissions: { deny } })];
 }
 
 /** Run the medic. `auto` = triggered by a failure (rate-limited to once per hour per problem kind). */
