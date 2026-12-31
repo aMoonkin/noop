@@ -220,9 +220,15 @@ function usesGateway(a: Account): boolean {
 }
 
 /** When the CLI's login was last written: a new login (another account) changes it. */
-function credStamp(a: Account): number {
+export function credStamp(a: Account): number {
   if (a.cli === "agy") {
-    try { return statSync(join(agyHome(a), "antigravity-oauth-token-unified")).mtimeMs; } catch { return 0; }
+    let file = 0;
+    try { file = statSync(join(agyHome(a), "antigravity-oauth-token-unified")).mtimeMs; } catch {}
+    // On macOS agy keeps the login in the Keychain (service gemini, account antigravity-unified) and prefers it over
+    // the token file: a login that only rewrote the file still ran as the old Keychain account. Watch the effective
+    // credential (the Keychain when it exists), or a re-login never clears a stale cooldown / quota.
+    const keychain = a.default && process.platform === "darwin" ? keychainStamp("gemini", "antigravity-unified") : 0;
+    return keychain || file;
   }
   const dir = a.default ? join(homedir(), a.cli === "claude" ? ".claude" : ".codex") : a.dir;
   const f = join(dir, a.cli === "claude" ? ".credentials.json" : "auth.json");
@@ -234,9 +240,10 @@ function credStamp(a: Account): number {
 }
 
 /** Modification time of a macOS Keychain generic password (no secret is read), 0 if missing. */
-function keychainStamp(service: string): number {
+function keychainStamp(service: string, account?: string): number {
   try {
-    const r = Bun.spawnSync(["security", "find-generic-password", "-s", service], { stdout: "pipe", stderr: "pipe" });
+    const args = ["security", "find-generic-password", "-s", service, ...(account ? ["-a", account] : [])];
+    const r = Bun.spawnSync(args, { stdout: "pipe", stderr: "pipe" });
     return r.exitCode === 0 ? parseKeychainMdat(r.stdout.toString()) : 0;
   } catch { return 0; }
 }

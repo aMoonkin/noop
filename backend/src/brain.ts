@@ -8,7 +8,7 @@
 // owner messages reach this daemon over the existing owner→fleet inbox (long-polled, so within milliseconds), and the
 // reply goes back as a normal feed event.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { type Account, accountEnv, accounts, claudeAuthArgs, classify, reportFailure, sharedKeyId, usable } from "./accounts";
+import { type Account, accountEnv, accounts, claudeAuthArgs, classify, credStamp, reportFailure, sharedKeyId, usable } from "./accounts";
 import { AGY_DENY_ALL_TOOLS, agyInputMessage, agyResult, agyStepUpdate } from "./agy-output";
 import { sharedSecrets } from "./secrets";
 import { channelPrompt } from "./channels";
@@ -297,6 +297,8 @@ export class AgyProcessModel implements Model {
   }
   /** Spawn the next process now, so the first message is fast too. */
   warm(_system = "") { if (!this.next || this.next.proc.exitCode !== null) { this.next?.proc.kill(); this.next = this.spawn(); } }
+  /** Drop the prewarmed process after the CLI's login changes: it would keep the old account's session. */
+  dispose() { this.next?.proc.kill(); this.next = null; }
   async open(system: string) {
     this.warm(system);
     const { proc, stderr, tail } = this.next!;
@@ -358,7 +360,11 @@ export class AgyModel implements Model {
     return accounts(loadConfig(), "agy").filter(usable);
   }
   private process(a: Account) {
-    const key = `${a.name}:${a.auth ?? "default"}:${sharedKeyId(a)}`;
+    // The credential stamp is part of the key: a process (or prewarmed one) started before a re-login keeps the old
+    // account's session. Drop it as soon as the credentials change, like ClaudeModel does for a shared token.
+    const base = `${a.name}:${a.auth ?? "default"}:${sharedKeyId(a)}`;
+    const key = `${base}:${credStamp(a)}`;
+    for (const [k, old] of this.processes) if (k.startsWith(`${base}:`) && k !== key) { old.dispose(); this.processes.delete(k); }
     let model = this.processes.get(key);
     if (!model) {
       model = new AgyProcessModel(this.model, this.cli, this.timeoutMs, a);

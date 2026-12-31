@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { accountEnv, agyGatewayAuth, classify, failoverAccount, loginArgv, loginHint, loginSpawn, orderedClis, pendingLoginIds, reportFailure, retryLogins, usable, type Account } from "../src/accounts";
@@ -487,6 +487,25 @@ describe("accounts for agy", () => {
         expect(usable(acct)).toBe(true);
         expect(usable(acct)).toBe(true);
       });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("agy chat drops its prewarmed process when the login changes", () => {
+    const dir = mkdtempSync(join(tmpdir(), "noop-agy-cache-"));
+    const acct: Account = { cli: "agy", name: "cache", dir };
+    const token = join(dir, "antigravity-oauth-token-unified");
+    try {
+      writeFileSync(token, "{}");
+      utimesSync(token, new Date(Date.UTC(2026, 0, 1)), new Date(Date.UTC(2026, 0, 1)));
+      const model = new AgyModel("gemini-helium-low", "agy", 10_000);
+      const first = (model as any).process(acct);
+      const processes = (model as any).processes as Map<string, unknown>;
+      expect(processes.size).toBe(1);
+      utimesSync(token, new Date(Date.UTC(2026, 0, 2)), new Date(Date.UTC(2026, 0, 2)));
+      const second = (model as any).process(acct);
+      expect(second).not.toBe(first);
+      expect(processes.size).toBe(1);
+      expect([...processes.values()][0]).toBe(second);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
