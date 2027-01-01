@@ -324,7 +324,7 @@ export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = 
       const read = prs.map((r) => readPrState(r).split(" "));
       const states = read.map(([s]) => s);
       if (!states.every((x) => x === "MERGED" || x === "CLOSED") || settledBeforeTask(task.meta, read.map(([, at]) => at))) continue;
-      writeDoc(P("tasks", "done", `${task.meta.id}.md`), { ...task.meta, status: "done", finished: new Date(t).toISOString(), wake_at: undefined, claimed_by: undefined },
+      writeDoc(P("tasks", "done", `${task.meta.id}.md`), { ...task.meta, status: "done", finished: new Date(t).toISOString(), wake_at: undefined, wait_kind: undefined, wait_ready: undefined, claimed_by: undefined },
         `${task.body ?? ""}\n\n> Supervisor (${now()}): ${prs.join(", ")} ${states.join("/").toLowerCase()} while this task was blocked; closed without further work or notices.\n`);
       unlinkSync(task.path);
       tasks.splice(tasks.indexOf(task), 1);
@@ -337,7 +337,7 @@ export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = 
     // the PR is done, so extra checks become a recorded verification gap instead of another wait.
     if (task.meta.supervisor_merged_prs === signature && task.folder === "waiting") {
       const gap = task.meta.waiting_on ? ` Unfinished verification recorded as a gap: ${task.meta.waiting_on}` : "";
-      writeDoc(P("tasks", "done", `${task.meta.id}.md`), { ...task.meta, status: "done", finished: new Date(t).toISOString(), wake_at: undefined, wait_kind: undefined, claimed_by: undefined, verification_gap: task.meta.waiting_on },
+      writeDoc(P("tasks", "done", `${task.meta.id}.md`), { ...task.meta, status: "done", finished: new Date(t).toISOString(), wake_at: undefined, wait_kind: undefined, wait_ready: undefined, claimed_by: undefined, verification_gap: task.meta.waiting_on },
         `${task.body ?? ""}\n\n> Supervisor (${now()}): ${prs.join(", ")} already merged and the task waited again; closed as done.${gap}\n`);
       unlinkSync(task.path);
       tasks.splice(tasks.indexOf(task), 1);
@@ -347,7 +347,7 @@ export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = 
     if (task.meta.supervisor_merged_prs === signature) continue;
     const read = prs.map((r) => readPrState(r).split(" "));
     if (!read.every(([s]) => s === "MERGED") || settledBeforeTask(task.meta, read.map(([, at]) => at))) continue;
-    writeDoc(P("tasks", "inbox", `${task.meta.id}.md`), { ...task.meta, status: undefined, finished: undefined, resumed: "yes", supervisor_merged_prs: signature, wake_at: undefined, wait_kind: undefined, claimed_by: undefined },
+    writeDoc(P("tasks", "inbox", `${task.meta.id}.md`), { ...task.meta, status: undefined, finished: undefined, resumed: "yes", supervisor_merged_prs: signature, wake_at: undefined, wait_kind: undefined, wait_ready: undefined, claimed_by: undefined },
       `${task.body ?? ""}\n\n> Supervisor (${now()}): ${prs.join(", ")} merged while this task waited. Check remaining acceptance criteria and follow-ups; return done if the goal is met, otherwise continue the unfinished work. Do not wait for these PRs to merge again. After a merge only acceptance prerequisites remain: record any extra verification you cannot finish now (screenshots, device checks) as a verification gap in the summary and return done; returning waiting again closes this task automatically.\n`);
     unlinkSync(task.path);
     tasks.splice(tasks.indexOf(task), 1);
@@ -373,7 +373,7 @@ export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = 
     if (!v) continue;
     const { meta, body } = task;
     const back = (extra: Record<string, string | undefined>, note: string) => {
-      writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined, status: undefined, wake_at: undefined, wait_kind: undefined, ...extra },
+      writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined, status: undefined, wake_at: undefined, wait_kind: undefined, wait_ready: undefined, ...extra },
         `${body ?? ""}\n\n> Supervisor (${now()}): ${note}\n`);
       unlinkSync(task.path);
     };
@@ -443,7 +443,7 @@ export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = 
       for (const id of fresh) {
         const x = byId.get(id)!;
         if (x.meta.supervisor_precedent) continue; // applied once already: the task's own wait stands, never loop
-        writeDoc(P("tasks", "inbox", `${id}.md`), { ...x.meta, claimed_by: undefined, status: undefined, wake_at: undefined, wait_kind: undefined, decision: undefined, resumed: "yes", supervisor_precedent: prec.id },
+        writeDoc(P("tasks", "inbox", `${id}.md`), { ...x.meta, claimed_by: undefined, status: undefined, wake_at: undefined, wait_kind: undefined, wait_ready: undefined, decision: undefined, resumed: "yes", supervisor_precedent: prec.id },
           `${x.body ?? ""}\n\n> Supervisor (${now()}): ${CAUSE_LABEL(cause)}. Settled by ${prec.id}, applied without a new card: ${prec.answer}\nIf the environment is still unusable after checking it, record the unverified gap in the PR/task and return done; do not return waiting on it again.\n`);
         unlinkSync(x.path);
         journal(host, L(`🧭 supervisor: ${id} ${CAUSE_LABEL(cause)}, applied ${prec.id} instead of a new card`, `🧭 supervisor: ${id} ${CAUSE_LABEL(cause)}，按 ${prec.id} 处理，不再发卡`)); counts.resume++;

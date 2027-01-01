@@ -29,6 +29,7 @@ import { type Brief, briefFeedback } from "./briefing";
 import { ensureWebClient } from "./webclient";
 import { localSecretList, localSecretPut, localSecretReveal } from "./secrets";
 import { serverNow } from "./sync";
+import { isDelegatedParent } from "./waits";
 import { checkSlack, OLD_MARK, SLACK_MANIFEST, slackOn, slackStatus } from "./slack";
 import { DISCORD_PERMISSIONS, discordRules, discordStatus } from "./discord";
 import { type McpServer, mcpProblem, mcpServers } from "../../src/state/mcp-servers";
@@ -226,11 +227,12 @@ export function taskView(path: string, state: string, log: string[]) {
       const text = raw.slice(lead.length).replace(new RegExp(`^${m.id}\\b[:：]?\\s*`), "").trim();
       return { day: x[1], time: x[2], host: x[3], kind, text };
     });
-  if (state === "waiting" && (m.wake_at || m.wait_kind)) state = "parked"; // waiting on something slow (CI, a release), not on sub-tasks
+  const delegated = state === "waiting" && isDelegatedParent(m);
+  if (state === "waiting" && !delegated && (m.wake_at || m.wait_kind)) state = "parked"; // waiting on something slow (CI, a release), not on sub-tasks
   // queued, but no online machine can run it (a task that needs Windows while none is up): it waits for one, not for a turn
   const needs = state === "inbox" && m.parked && m.requires ? String(m.requires) : undefined;
   if (needs) state = "nohost";
-  return { id: m.id, title: m.title, agent: m.agent, host: m.claimed_by, state, needs, waiting_on: m.waiting_on, wake_at: m.wake_at, started: m.started, created: m.created, cli: m.cli_used, model: m.model,
+  return { id: m.id, title: m.title, agent: m.agent, host: m.claimed_by, state, needs, waiting_on: delegated ? undefined : m.waiting_on, wake_at: delegated ? undefined : m.wake_at, started: m.started, created: m.created, cli: m.cli_used, model: m.model,
     finished: m.finished, updated: m.finished ?? m.started ?? m.created, attempt: m.attempt, decision: m.decision, request, runs, steps };
 }
 

@@ -113,7 +113,8 @@ export function parseTaskBody(title: string | undefined, body: string) {
 const HISTORY_STATES = [...TASK_STATES, "rejected"] as const;
 const historyRow = (f: FileRow, folder: string) => {
   const { meta: m } = parseDoc(f.text);
-  const state = folder === "waiting" && m.wake_at ? "parked" : folder === "inbox" && m.parked && m.requires ? "nohost" : folder === "rejected" ? "cancelled" : folder;
+  const delegated = folder === "waiting" && m.status === "delegated" && Boolean((m.children ?? "").split(",").map((s) => s.trim()).filter(Boolean).length);
+  const state = folder === "waiting" && !delegated && m.wake_at ? "parked" : folder === "inbox" && m.parked && m.requires ? "nohost" : folder === "rejected" ? "cancelled" : folder;
   return { id: m.id || f.path.split("/").pop()!.replace(/\.md$/, ""), title: m.title ?? "", agent: m.agent, host: m.claimed_by, state, needs: state === "nohost" ? m.requires : undefined,
     started: m.started, created: m.created, finished: m.finished ?? m.cancelled, updated: m.finished ?? m.cancelled ?? m.started ?? m.created ?? f.updated, attempt: m.attempt, cli: m.cli_used, model: m.model, summary: lastRunSummary(f.text) };
 };

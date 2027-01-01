@@ -31,6 +31,7 @@ import { coversPrAction, prExcerpt, prLedgerRejection, sortPrs, STALE_RC_DAYS } 
 import { parseTaskBody } from "../cloud/src/tools";
 import { type Cfg, L, P, _commitPush, hostName, journal, list, loadConfig, locked, newTask, now, readDoc, writeDoc } from "./core";
 import { agentMergeRepos } from "./merge";
+import { isDelegatedParent } from "./waits";
 import {
   type MergeEntry, classifyRefusal, dropMergeEntry, headChange, mergeEntries, mergeEntry, mergeRequestView, putMergeEntry,
   resetMergeQueueForTest, retryDelayMs,
@@ -704,7 +705,7 @@ function scanLocalPrLinks(): LocalPrLinks {
       const taskItem: PrLinkedTask = {
         id: meta.id,
         title: meta.title ?? meta.id,
-        state: state === "waiting" && (meta.wake_at || meta.wait_kind) ? "parked" : state,
+        state: state === "waiting" && !isDelegatedParent(meta) && (meta.wake_at || meta.wait_kind) ? "parked" : state,
         agent: meta.agent ?? "lead",
         ...(action ? { action } : {}),
         updatedAt: meta.finished ?? meta.started ?? meta.created ?? lastRun?.ts,
