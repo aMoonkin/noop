@@ -188,13 +188,17 @@ export function claudeAuthArgs(env: Record<string, string | undefined>): string[
  *  the account behind a login link that can never complete. Returns what makes the account gateway-backed. */
 export function gatewayAuth(dir: string, env: Record<string, string | undefined> = process.env): string | null {
   let fileEnv: Record<string, string> = {};
+  let apiKeyHelper = "";
   try {
-    const parsed = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"))?.env;
+    const raw = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
+    if (typeof raw?.apiKeyHelper === "string" && raw.apiKeyHelper.trim()) apiKeyHelper = raw.apiKeyHelper.trim();
+    const parsed = raw?.env;
     if (parsed && typeof parsed === "object") fileEnv = Object.fromEntries(Object.entries(parsed).filter(([, v]) => typeof v === "string")) as Record<string, string>;
   } catch {}
   const merged = { ...fileEnv, ...env };
   if (merged.ANTHROPIC_AUTH_TOKEN) return "auth-token";
   if (merged.ANTHROPIC_API_KEY) return "api-key";
+  if (apiKeyHelper) return "api-key-helper";
   const base = merged.ANTHROPIC_BASE_URL;
   return base && !/^https?:\/\/api\.anthropic\.com(\/|$)/.test(base) ? "base-url" : null;
 }
@@ -530,7 +534,7 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
       const refused = classify(output) === null && gatewayRefused(output);
       journal(host, refused ? `${key(a)} gateway refused this machine (403 Forbidden) → cooldown 1h` : `${key(a)} gateway auth failed → cooldown 1h (no OAuth login for gateway accounts)`);
       const other = cliName(orderedClis(cfg).find((c) => c !== a.cli) ?? AGENT_CLIS[0]);
-      const where = a.cli === "claude" ? "~/.claude/settings.json (ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN)"
+      const where = a.cli === "claude" ? "~/.claude/settings.json (ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN / apiKeyHelper)"
         : a.cli === "codex" ? "~/.codex/config.toml ([model_providers.*]: experimental_bearer_token / env_key / base_url)"
         : "~/.gemini/antigravity-cli/settings.json (modelProvider)";
       if (refused) void notify(L(`${cliName(a.cli)} (${host}): the API gateway refuses this machine (403 Forbidden), most likely because it is not on the company network. Tasks go to the other accounts for now. Connect the VPN on that machine, or have its IP allowed on the gateway.`,

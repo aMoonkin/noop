@@ -18,6 +18,12 @@ test("detects the gateway env block in settings.json", () => {
   expect(gatewayAuth(dir, {})).toBe("auth-token");
 });
 
+test("detects apiKeyHelper in settings.json even with default Anthropic base URL", () => {
+  const dir = mkdtempSync(join(tmpdir(), "noop-gateway-helper-"));
+  writeFileSync(join(dir, "settings.json"), JSON.stringify({ apiKeyHelper: "/usr/local/bin/get-key" }));
+  expect(gatewayAuth(dir, {})).toBe("api-key-helper");
+});
+
 test("detects an inherited gateway base URL", () => {
   expect(gatewayAuth("/nonexistent", { ANTHROPIC_BASE_URL: "https://gateway.example.com" })).toBe("base-url");
 });
