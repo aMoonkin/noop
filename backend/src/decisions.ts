@@ -292,7 +292,7 @@ export function closeDecision(id: string, answer: string, by: string, note = "")
     // only acts if the answer says so (no keyword matching on the owner's words). Supervisor cards never open a gate.
     const gated = /^owner/.test(by) && !meta.supervisor_cause;
     writeDoc(P("tasks", "inbox", `${task}.md`),
-      { ...tm, claimed_by: undefined, status: undefined, resumes: id, gate_override: gated ? id : undefined },
+      { ...tm, claimed_by: undefined, status: undefined, wake_at: undefined, wait_kind: undefined, wait_ready: undefined, resumes: id, gate_override: gated ? id : undefined },
       `${tb}\n\n## Decision ${id} (${by})\nQ: ${meta.question}\nA: **${answer}**\n${chosenOptions(meta.options, answer)}Continue the task accordingly.\n`);
     unlinkSync(t);
   }
@@ -329,7 +329,7 @@ export function ignoreDecision(id: string, by: string): boolean {
     if (retireDuplicateWait(t, duplicates.get(task))) continue;
     const { meta: tm, body: tb } = readDoc(t);
     // no gate_override: skipping a card never authorises a gated action (merge, release, external message)
-    writeDoc(P("tasks", "inbox", `${task}.md`), { ...tm, claimed_by: undefined, status: undefined, resumes: id },
+    writeDoc(P("tasks", "inbox", `${task}.md`), { ...tm, claimed_by: undefined, status: undefined, wake_at: undefined, wait_kind: undefined, wait_ready: undefined, resumes: id },
       `${tb}\n\n## Decision ${id} (${by})\nQ: ${meta.question}\nA: **${IGNORE}** — the owner skipped this card without choosing; it is NOT a rejection and NOT a reason to stop. ` +
       `First check the chat after the card: the owner may have answered there in their own words; follow that. Otherwise decide yourself ` +
       `(usually the recommendation) within the autonomy policy. A gated step (merge, release, public API, external message) stays undone: ` +
@@ -376,7 +376,7 @@ export function withdrawDecision(id: string, reason: string, by: string): string
     const t = P("tasks", "blocked", `${task}.md`);
     if (!existsSync(t)) continue;
     const { meta: tm, body: tb } = readDoc(t);
-    writeDoc(P("tasks", "inbox", `${task}.md`), { ...tm, claimed_by: undefined, status: undefined, resumes: id, gate_override: undefined },
+    writeDoc(P("tasks", "inbox", `${task}.md`), { ...tm, claimed_by: undefined, status: undefined, wake_at: undefined, wait_kind: undefined, wait_ready: undefined, resumes: id, gate_override: undefined },
       `${tb}\n\n## Decision ${id} withdrawn (${by})\nQ: ${meta.question}\nWithdrawn before the owner answered: **${why}**\n` +
       `This is not an answer and approves nothing: a gated step (merge, release, external message) stays undone. Check the current state first. ` +
       `Return done if nothing is left to do; ask a new card only for something that still needs the owner.\n`);

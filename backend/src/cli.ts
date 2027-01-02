@@ -17,7 +17,7 @@ import { startScopes } from "./scope";
 import { reapTaskTmp, taskTmpEnv } from "./tasktmp";
 import { KILLED, RUN_LIMIT, STALLED, type Result, agentProcs, ask, buildPrompt, parseResult, quickAsk, runAgent, runLimits, startModel } from "./runner";
 import { loadedRules, maybeCompactMemory, writeRules } from "./rules";
-import { answersFollowUp, backoffMinutes, CHECKED_FALLBACK_MIN, CHECKPOINT_NOTE, isNoChangeRoutine, MAX_WAKES, moveTarget, sameWaitAgain, tooManyWakes, VERIFY_CAP, waitMeta, waitReason } from "./waits";
+import { answersFollowUp, backoffMinutes, CHECKED_FALLBACK_MIN, CHECKPOINT_NOTE, CLEAR_PARKED_WAIT, isDelegatedParent, isNoChangeRoutine, MAX_WAKES, moveTarget, sameWaitAgain, tooManyWakes, VERIFY_CAP, waitMeta, waitReason } from "./waits";
 import { benchCmd, leaseHeld, recoverLease, resetAgents } from "./bench";
 import { allowedParallel, budget, canRunHeavy, ensureDisk, heldForOwner, openTaskIds, pressureOf, sample, settling } from "./resources";
 import { homedir } from "node:os";
@@ -431,10 +431,10 @@ async function processTask(path: string, cfg: Cfg, host: string) {
 
   const move = moveTarget(meta, res, host, knownWorkers());
   if (delegated && children.length) { // wait for children, then wake up to consolidate
-    writeDoc(P("tasks", "waiting", `${meta.id}.md`), { ...done, wait_reason: "task", children: children.join(",") }, body + runNote + added);
+    writeDoc(P("tasks", "waiting", `${meta.id}.md`), { ...done, ...CLEAR_PARKED_WAIT, wait_reason: "task", children: children.join(",") }, body + runNote + added);
     journal(host, `🧩 ${meta.id} delegated to ${children.join(", ")}`);
   } else if (move && "host" in move) { // the same task goes on elsewhere, so its approval goes with it; a followup would have none
-    writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...done, status: undefined, claimed_by: undefined, gate_override: meta.gate_override, host: move.host, requires: move.requires, moves: String(Number(meta.moves ?? 0) + 1) },
+    writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...done, status: undefined, claimed_by: undefined, wake_at: undefined, wait_kind: undefined, wait_ready: undefined, gate_override: meta.gate_override, host: move.host, requires: move.requires, moves: String(Number(meta.moves ?? 0) + 1) },
       `${body}${runNote}\nMoved here from ${host} with its approval. Still to do: ${res.waiting_on || "see the run above"}\n`);
     journal(host, L(`➡️ ${meta.id} moves to ${move.host}: ${res.waiting_on ?? ""}`, `➡️ ${meta.id} 换到 ${move.host} 继续：${res.waiting_on ?? ""}`));
   } else if (res.status === "waiting") { // parked: the slot is free until the wait is over
@@ -445,7 +445,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     const check = w.resumes ? undefined : res.wait_check || undefined;
     const wakes = wakesAfterRun(meta, res);
     // the owner's approval covers the whole task: a wait for CI before the approved merge must not revoke it
-    writeDoc(P("tasks", "waiting", `${meta.id}.md`), { ...done, gate_override: meta.gate_override, waiting_since: meta.waiting_since || now(), parked_at: now(), wake_at: w.wake_at, wait_kind: w.kind, wait_reason: waitReason(res), wakes: wakes ? String(wakes) : undefined,
+    writeDoc(P("tasks", "waiting", `${meta.id}.md`), { ...done, gate_override: meta.gate_override, waiting_since: meta.waiting_since || now(), parked_at: now(), wake_at: w.wake_at, wait_kind: w.kind, wait_ready: undefined, wait_reason: waitReason(res), wakes: wakes ? String(wakes) : undefined,
       waiting_on: res.waiting_on ?? "", wait_check: check, wait_check_base: check && waitBase, wait_note: res.summary?.trim() || meta.wait_note },
       body + runNote + `\n**Waiting on:** ${res.waiting_on ?? "?"} (${w.kind === "human" ? "wakes on the owner's answer or an event" : `check again ${w.wake_at}`})\n` + (move && "refused" in move ? `**Not moved:** ${move.refused}\n` : ""));
     // a stage finished before the wait: bring it to the main chat like a result, once per new summary (a recheck with nothing new stays quiet)
@@ -991,10 +991,11 @@ export function wakeParents(host: string, ready = new Set<string>()) {
   for (const p of list(P("tasks", "waiting"), /^T-.*\.md$/)) {
     const { meta, body } = readDoc(p);
     if (!meta.id) continue; // a stray note, not a task (collectNotes in core.ts)
-    if (meta.wait_kind === "human" && !meta.wake_at) { // waits on a person: only an event wakes it, never the clock
+    const delegatedParent = isDelegatedParent(meta);
+    if (!delegatedParent && meta.wait_kind === "human" && !meta.wake_at) { // waits on a person: only an event wakes it, never the clock
       if (!ready.has(meta.id)) continue;
     }
-    if (meta.wake_at || meta.wait_kind) { // parked on something slow: back to the queue once the time is up, or as soon as its check changes
+    if (!delegatedParent && (meta.wake_at || meta.wait_kind)) { // parked on something slow: back to the queue once the time is up, or as soon as its check changes
       if (meta.wake_at && Date.parse(meta.wake_at) > Date.now() && !ready.has(meta.id)) continue;
       // A CI wait with a wait_check is watched by the daemon for free; waking an agent only to see "still pending" burns a
       // slot and a wake. Until its check changes, the timer is just a fallback (CHECKED_FALLBACK_MIN after parking).
@@ -1040,7 +1041,7 @@ export function wakeParents(host: string, ready = new Set<string>()) {
       const last = withoutDropped(k.body.split("## Run ").pop() ?? "");
       return `### ${id} [${k.meta.agent}] ${k.meta.title} — ${f}\n${last.slice(-1500)}`;
     }).join("\n\n");
-    writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, children: undefined, held: undefined, status: undefined, claimed_by: undefined, consolidating: "yes", priority: "high" },
+    writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, ...CLEAR_PARKED_WAIT, children: undefined, held: undefined, status: undefined, claimed_by: undefined, consolidating: "yes", priority: "high" },
       `${body}\n\n## Results from delegated subtasks\n${results}\n\nConsolidate these into the final outcome for the owner: return "done" with a crisp result summary (+attachments), or "needs_decision" with options if the owner must choose. Do not delegate again unless something essential is missing.\n`);
     unlinkSync(p);
     journal(host, `🧩 ${meta.id} subtasks finished → consolidating`);
@@ -1096,6 +1097,7 @@ export async function checkWaits(now = Date.now(), everyMs?: number, host?: stri
   const waiting = new Set<string>();
   for (const p of list(P("tasks", "waiting"), /^T-.*\.md$/)) {
     const { meta } = readDoc(p);
+    if (isDelegatedParent(meta)) continue; // waits on delegated children, not a stale wait_check
     if (meta.wait_ready === "yes") { ready.add(meta.id); continue; } // another host saw its check change
     if (!(meta.wake_at || meta.wait_kind) || !meta.wait_check) continue;
     if (host !== undefined && !runsCheckHere(meta, host, primary)) continue;
@@ -1481,9 +1483,9 @@ export const closeTask = (host: string, tid: string, done = false) => locked(asy
   if (where === "active" && meta.claimed_by && meta.claimed_by !== host) return `running on ${meta.claimed_by}`;
   if (runningIds.has(tid)) cancelled.add(tid); // with no run alive the mark would drop the next one after a reopen
   agentProcs.get(tid)?.kill("SIGTERM");
-  if (done) writeDoc(P("tasks", "done", `${tid}.md`), { ...meta, claimed_by: undefined, finished: now(), wake_at: undefined },
+  if (done) writeDoc(P("tasks", "done", `${tid}.md`), { ...meta, claimed_by: undefined, finished: now(), wake_at: undefined, wait_kind: undefined, wait_ready: undefined },
     `${body}\n\n## Done ${now()}\nThe owner marked this task done (finished it himself).\n`);
-  else writeDoc(P("tasks", "rejected", `${tid}.md`), { ...meta, claimed_by: undefined, cancelled: now(), wake_at: undefined },
+  else writeDoc(P("tasks", "rejected", `${tid}.md`), { ...meta, claimed_by: undefined, cancelled: now(), wake_at: undefined, wait_kind: undefined, wait_ready: undefined },
     `${body}\n\n## Cancelled ${now()}\nThe owner cancelled this task.\n`);
   unlinkSync(f);
   for (const kid of (meta.children ?? "").split(",").filter(Boolean)) { // its sub-tasks go with it

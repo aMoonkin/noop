@@ -6,6 +6,25 @@ import { type HostBeat, L, matches, reqList } from "./core";
 /** event: a days-long external event (a stable release, someone else merging upstream); wait_check wakes it, the clock is a daily fallback. */
 export type WaitKind = "human" | "ci" | "event";
 
+/** Parked-wait fields that never belong on a delegated parent waiting on sub-tasks (or once it wakes to consolidate). */
+export const CLEAR_PARKED_WAIT = {
+  wake_at: undefined,
+  wait_kind: undefined,
+  wait_ready: undefined,
+  wait_check: undefined,
+  wait_check_base: undefined,
+  waiting_on: undefined,
+  waiting_since: undefined,
+  parked_at: undefined,
+  wait_note: undefined,
+  wait_reason: undefined,
+  wakes: undefined,
+} as const;
+
+/** A waiting task parked solely on delegated children (distinct from a human/CI/event wait). */
+export const isDelegatedParent = (meta: { status?: string; children?: string }): boolean =>
+  meta.status === "delegated" && Boolean((meta.children ?? "").split(",").map((s) => s.trim()).filter(Boolean).length);
+
 const HUMAN = /owner|老板|CEO|你(来|手动|点|合并|确认|发布)|手动|人工|manual|by hand|decision|决策|决定|approv|批准|确认后|answer|回复卡/i;
 
 const EVENT = /正式版|下(一|个)+(个)?(正式)?(版本|版)|发版|release (is )?(out|published|tagged)|next (stable )?release|upstream (merge|release)|上游(合并|发布)|等.{0,12}(发布|上线)/i;

@@ -3,6 +3,7 @@
 import { existsSync, unlinkSync } from "node:fs";
 import { type Cfg, L, P, fileId, journal, list, nextId, now, readDoc, writeDoc } from "./core";
 import { notify } from "./notify";
+import { isDelegatedParent } from "./waits";
 
 export type Level = "onboarding" | "assisted" | "autonomous";
 /** Global level, optionally overridden per agent ([autonomy.agents] reviewer = "assisted") as trust is earned. */
@@ -57,6 +58,7 @@ export function routineParkedOnDecision(name: string, host?: string): string {
   const open = (id: string) => /^D-\d+$/.test(id) && existsSync(P("decisions", "open", `${id}.md`));
   for (const p of list(P("tasks", "waiting"), /^T-.*\.md$/)) {
     const m = readDoc(p).meta;
+    if (isDelegatedParent(m)) continue;
     if (!isRoutine(m, name) || (host && m.host !== host)) continue;
     if ((m.wait_kind ?? "human") !== "human") continue;
     // the card path, not a bare id: a wait on a PR that merely mentions "D-0004" must not silence the routine
@@ -158,6 +160,7 @@ export function newestParkedCopies(): Map<string, { id: string; at: string }> {
   const out = new Map<string, { id: string; at: string }>();
   for (const p of list(P("tasks", "waiting"), /^T-.*\.md$/)) {
     const m = readDoc(p).meta;
+    if (isDelegatedParent(m)) continue;
     const key = parkedKey(m);
     if (!key) continue;
     const at = parkedAt(m);
