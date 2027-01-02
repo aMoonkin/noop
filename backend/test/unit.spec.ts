@@ -111,6 +111,8 @@ test("result parsing drops a stray bare word between members", () => {
   expect(parseResult(out)).toMatchObject({ status: "done", summary: "ok", channels: ["c"] });
   // literals and exponents survive the repair
   expect(parseResult('```json\n{"status":"done","summary":"ok",x "n":1e3,"b":true,"z":null}\n```')).toMatchObject({ n: 1000, b: true, z: null });
+  // a stray word after an array/object member still parses: the quote before ] stays a string end
+  expect(parseResult('```json\n{"status":"done","summary":"ok","channels":["c"],\n tml "x":1}\n```')).toMatchObject({ status: "done", summary: "ok", channels: ["c"], x: 1 });
 });
 
 test("result parsing repairs a raw line break inside a JSON string", () => {
@@ -166,6 +168,19 @@ test("result parsing repairs a bare double quote inside a JSON string", () => {
   // escaped quotes and nested objects must keep parsing as before
   const ok = '```json\n{"status":"done","summary":"say \\"hi\\"","followups":[{"title":"x"}]}\n```';
   expect(parseResult(ok)).toMatchObject({ status: "done", summary: 'say "hi"', followups: [{ title: "x" }] });
+});
+
+test("result parsing repairs an inner quoted value followed by ] or }", () => {
+  // real run (T-0010 attempt 1, 2026-12-26): agy finished with a valid result but wrote the raw text
+  // `reporter=["claude"] 也将一并恢复生效` inside a summary string; the parser closed the string at `]"` and re-ran the task
+  const out = '```json\n{"status":"needs_decision","summary":"已迁移配置（settings.json 中已有 reporter=["claude"] 也将一并恢复生效）。","options":["A: x"]}\n```';
+  expect(parseResult(out)).toMatchObject({
+    status: "needs_decision",
+    summary: '已迁移配置（settings.json 中已有 reporter=["claude"] 也将一并恢复生效）。',
+    options: ["A: x"],
+  });
+  const err = '```json\n{"status":"done","summary":"ok","lessons":["call foo(["a"]) then"]}\n```';
+  expect(parseResult(err)).toMatchObject({ status: "done", lessons: ['call foo(["a"]) then'] });
 });
 
 test("owner image uploads: images only, 10 MB, attachments are the hub's own media", async () => {

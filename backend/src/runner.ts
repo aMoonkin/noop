@@ -636,8 +636,21 @@ function parsed(text: string): Result | null {
   } catch { return null; }
 }
 
+/** Whether the text after `pos` can still continue JSON: a closing quote before `}`/`]` is a real string end only if
+ * what follows is a delimiter, key/value start or the end of the block. Prose after `]"` or `}"` means the quote was
+ * an inner quote (e.g. `reporter=["claude"] 也将…`, T-0010). */
+function jsonContinues(s: string, pos: number): boolean {
+  let k = pos;
+  while (k < s.length && /\s/.test(s[k])) k++;
+  if (k >= s.length) return true;
+  const ch = s[k];
+  return ch === "," || ch === "}" || ch === "]" || ch === ":" || ch === '"' || ch === "{" || ch === "["
+    || /[-0-9]/.test(ch) || /^(true|false|null)\b/.test(s.slice(k));
+}
+
 /** Models occasionally put a literal line break, a bare `"` or a lone backslash inside a JSON string, or a stray word between members. Keep the text, make the block parseable.
- * A `"` inside a string is a stray quote unless the next non-space character can follow a value (`:`, `,`, `}`, `]`, end). */
+ * A `"` inside a string is a stray quote unless the next non-space character can follow a value (`:`, `,`, `}`, `]`, end)
+ * and the text after that delimiter still looks like JSON. */
 function repairJson(json: string): string {
   let out = "", inString = false, escaped = false;
   for (let i = 0; i < json.length; i++) {
@@ -653,7 +666,8 @@ function repairJson(json: string): string {
       let j = i + 1;
       while (j < json.length && /\s/.test(json[j])) j++;
       const next = json[j] ?? "";
-      if (next === "" || next === "," || next === ":" || next === "}" || next === "]") { inString = false; out += c; }
+      const closes = next === "" || next === "," || next === ":" || ((next === "}" || next === "]") && jsonContinues(json, j + 1));
+      if (closes) { inString = false; out += c; }
       else out += '\\"';
       continue;
     }
